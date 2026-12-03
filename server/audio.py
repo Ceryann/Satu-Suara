@@ -3,7 +3,6 @@ import asyncio
 import struct
 import threading
 import time
-from collections import deque
 
 import numpy as np
 
@@ -44,16 +43,20 @@ def to_pcm16(x: np.ndarray) -> bytes:
 
 MIN_DELAY_MS = 200          # delay target yang bisa diatur dari dashboard
 MAX_DELAY_MS = 2000
-HOST_MAX_VOLUME = 200       # speaker PC boleh dinaikkan sampai 200% (gain 2x, dengan pembatas lembut)
+HOST_MAX_VOLUME = 200       # speaker PC boleh dinaikkan sampai 200% (dengan pembatas lembut)
+HOST_BOOST_DB = 12.0        # slider 100% -> 200% = 0 -> +12 dB (gain 1x -> 4x). Turunkan ke 8-9 jika terlalu pecah.
 
 
 def volume_to_gain(volume: float, muted: bool = False, max_volume: float = 100.0) -> float:
     """Skala 0..100 -> gain kuadrat (lebih sesuai pendengaran daripada linear).
-    Di atas 100 (hanya bila max_volume > 100): gain linear 1..2, menyambung mulus di 100."""
+    Di atas 100 (hanya bila max_volume > 100): skala dB linear 0..HOST_BOOST_DB, sehingga tiap langkah
+    slider terasa merata di telinga. Menyambung mulus di 100 (gain 1,0)."""
     if muted:
         return 0.0
     v = max(0.0, min(float(max_volume), float(volume)))
-    return (v / 100.0) ** 2 if v <= 100.0 else v / 100.0
+    if v <= 100.0:
+        return (v / 100.0) ** 2
+    return 10.0 ** ((v - 100.0) / 100.0 * HOST_BOOST_DB / 20.0)
 
 
 def apply_gain(pcm: bytes, gain: float) -> bytes:
@@ -254,7 +257,6 @@ class AudioEngine:
         self._loop = None
         self._last_chunk = 0.0
         self._warned = False
-        self._send_lag = deque(maxlen=250)  # ~10 dtk: berapa lama setelah chunk selesai ditangkap ia baru disiarkan (ms)
 
     def start(self, loop) -> None:
         self._loop = loop
@@ -291,7 +293,6 @@ class AudioEngine:
         return {
             "capture": getattr(self.source, "description", "") if self.source is not None else "",
             "audio_active": age is not None and age < 1.5,
-            "send_lag_ms": round(max(self._send_lag), 1) if self._send_lag else None,
         }
 
     def describe(self) -> str:
@@ -311,7 +312,6 @@ class AudioEngine:
 
     def _broadcast(self, capture_ms: float, pcm: bytes) -> None:
         self._last_chunk = time.monotonic()
-        self._send_lag.append(max(0.0, now_ms() - (capture_ms + CHUNK_MS)))
         play_at = capture_ms + self.delay_ms
         if self._delay_dirty:               # delay baru lebih kecil: lewati chunk sampai linimasa menyusul
             if play_at < self._next_play_at - 1.0:
