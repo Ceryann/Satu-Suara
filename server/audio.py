@@ -43,8 +43,8 @@ def to_pcm16(x: np.ndarray) -> bytes:
 
 MIN_DELAY_MS = 200          # delay target yang bisa diatur dari dashboard
 MAX_DELAY_MS = 2000
-HOST_MAX_VOLUME = 200       # speaker PC boleh dinaikkan sampai 200% (dengan pembatas lembut)
-HOST_BOOST_DB = 12.0        # slider 100% -> 200% = 0 -> +12 dB (gain 1x -> 4x). Turunkan ke 8-9 jika terlalu pecah.
+HOST_MAX_VOLUME = 300       # dinaikkan dari 200 ke 300 (300%)
+HOST_BOOST_DB = 18.0        # dinaikkan dari 12.0 ke 18.0 dB     
 
 
 def volume_to_gain(volume: float, muted: bool = False, max_volume: float = 100.0) -> float:
