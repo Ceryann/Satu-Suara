@@ -249,6 +249,7 @@ button:focus-visible, input:focus-visible{outline:3px solid var(--text); outline
       <p id="test-line" class="tiny" role="status"></p>
       <p id="info" class="tiny" role="status"></p>
       <p id="wake-line" class="tiny" role="status"></p>
+      <p id="diag-line" class="tiny" role="status"></p>
     </div>
 
     <div class="foot">
@@ -291,26 +292,6 @@ function deviceId() {
   return id;
 }
 
-// Bendera uji A/B (M6d): tambahkan ke tautan, mis. ...?t=XXXX&nodrift=1 atau &wake=off. Diingat di perangkat; &nodrift=0 / &wake=on mengembalikan.
-function flag(name) {
-  const q = new URLSearchParams(location.search).get(name);
-  if (q !== null) store.set("ss_flag_" + name, q);
-  return store.get("ss_flag_" + name);
-}
-const URL_NODRIFT = flag("nodrift") === "1", URL_NOWAKE = flag("wake") === "off";
-let srvFlags = { nodrift: false, nowake: false };     // uji A/B dari dashboard host (M6e), berlaku langsung
-let NO_DRIFT = URL_NODRIFT, NO_WAKE = URL_NOWAKE;
-function applyFlags(m) {
-  const wasWake = NO_WAKE;
-  srvFlags = { nodrift: !!m.nodrift, nowake: !!m.nowake };
-  NO_DRIFT = URL_NODRIFT || srvFlags.nodrift;
-  NO_WAKE = URL_NOWAKE || srvFlags.nowake;
-  if (NO_DRIFT) trimPpm = 0;
-  if (joined) {
-    if (NO_WAKE && !wasWake) releaseWake();
-    else if (!NO_WAKE && wasWake) acquireWake();
-  }
-}
 let token = new URLSearchParams(location.search).get("t");
 let ws = null, retries = 0, retryTimer = null;
 let joined = false, audioCtx = null, clickBuf = null, masterGain = null;
@@ -320,10 +301,18 @@ const HDR = 13, GAPLESS_TOL = 0.015;
 // jadwal menumpuk sampai melewati GAPLESS_TOL lalu terjadi lompatan (tik/celah). Sebagai gantinya, galat (ideal - nextStart)
 // ditaksir dengan median ~1,6 dtk dan dikoreksi lewat playbackRate yang sangat dekat dengan 1 (maks +-0,1% = +-1,7 sen).
 const DRIFT_DEAD = 0.0003, DRIFT_HORIZON = 1.5, TRIM_MAX = 0.001, ERR_WINDOW = 40, ERR_MIN = 10;
+// Rantai tahan pencilan: satu chunk yang jadwal idealnya melenceng (getOutputTimestamp Android kadang berjingkat) TIDAK
+// memutus rantai. Rantai baru dijangkar ulang bila galat > REANCHOR_BIG (lompatan nyata, mis. delay diubah dari
+// dashboard) atau melewati GAPLESS_TOL terus-menerus selama REANCHOR_RUN chunk berturut-turut.
+const REANCHOR_BIG = 0.04, REANCHOR_RUN = 5;
 const errHist = [];
+let offRun = 0;
 let trimPpm = 0, jumps = 0;
 let nextStart = 0, lastSeq = -1, lastAudioAt = 0, chunksPlayed = 0, lateChunks = 0;
 let stalls = 0, inLate = false, minLead = Infinity, reconnects = 0;   // stalls = episode chunk terlambat berturut-turut
+// Penggolong penyebab tersendat (ditampilkan di layar HP): jaringan/PC, HP macet, atau jadwal.
+let lastArrival = 0, longestGap = 0, stallNet = 0, stallApp = 0, stallSched = 0;
+let lastTick = performance.now(), lastBigLag = { t: 0, ms: 0 };
 // Volume/mute dari dashboard host (berlaku di atas slider volume lokal)
 let remoteVolume = 100, remoteMuted = false;
 let connected = false;
@@ -444,8 +433,25 @@ function onClick(m) {
 
 // ---- Audio PC: chunk 40 ms terjadwal berantai ------------------------------
 // Pesan biner: [u8 tipe=1][u32 seq][f64 play_at_ms][PCM s16le stereo 48 kHz], little-endian.
+
+// Satu episode chunk terlambat dicatat dan digolongkan 0,4 dtk kemudian (menunggu pewaktu 100 ms sempat melapor):
+//  - jadwal   : kiriman datang teratur tapi tetap terlambat -> pemetaan waktu/jam yang salah, bukan jaringan;
+//  - HP macet : kiriman tertahan dan pewaktu di HP ikut macet -> thread utama browser tersendat;
+//  - jaringan : kiriman tertahan sementara HP baik-baik saja -> Wi-Fi atau PC host.
+function noteStall(t, gap) {
+  if (gap > longestGap) longestGap = Math.round(gap);
+  setTimeout(() => {
+    if (gap < 150) stallSched++;
+    else if (lastBigLag.t > t - 1500 && lastBigLag.ms >= 0.5 * gap) stallApp++;
+    else stallNet++;
+  }, 400);
+}
+
 function onAudio(buf) {
-  lastAudioAt = performance.now();
+  const now = performance.now();
+  const gap = lastArrival ? now - lastArrival : 0;   // jeda sejak pesan audio sebelumnya (normal ~40 ms)
+  lastArrival = now;
+  lastAudioAt = now;
   if (!joined || !synced() || buf.byteLength <= HDR) return;
   const dv = new DataView(buf);
   if (dv.getUint8(0) !== 1) return;
@@ -455,24 +461,29 @@ function onAudio(buf) {
   const ideal = ctxTimeAtPerf(playAt - clockOffset) + manualOffsetMs / 1000;
   let when = ideal, rate = 1;
   const consecutive = lastSeq >= 0 && seq === ((lastSeq + 1) >>> 0);
-  // Berantai tanpa celah: jika chunk ini sambungan langsung dan selisih wajar, mulai tepat di akhir chunk sebelumnya.
-  if (consecutive && Math.abs(ideal - nextStart) < GAPLESS_TOL) {
-    when = nextStart;
-    errHist.push(ideal - nextStart);
-    if (errHist.length > ERR_WINDOW) errHist.shift();
-    if (errHist.length >= ERR_MIN) {
-      const sorted = errHist.slice().sort((a, b) => a - b), est = sorted[sorted.length >> 1];
-      if (!NO_DRIFT && Math.abs(est) > DRIFT_DEAD) rate = 1 - Math.max(-TRIM_MAX, Math.min(TRIM_MAX, est / DRIFT_HORIZON));
+  if (consecutive) {
+    const err = ideal - nextStart;
+    if (Math.abs(err) < GAPLESS_TOL) {
+      // Berantai tanpa celah: mulai tepat di akhir chunk sebelumnya.
+      offRun = 0;
+      when = nextStart;
+      errHist.push(err);
+      if (errHist.length > ERR_WINDOW) errHist.shift();
+      if (errHist.length >= ERR_MIN) {
+        const sorted = errHist.slice().sort((a, b) => a - b), est = sorted[sorted.length >> 1];
+        if (Math.abs(est) > DRIFT_DEAD) rate = 1 - Math.max(-TRIM_MAX, Math.min(TRIM_MAX, est / DRIFT_HORIZON));
+      }
+    } else if (Math.abs(err) < REANCHOR_BIG && ++offRun < REANCHOR_RUN) {
+      when = nextStart;                          // pencilan sesaat: pertahankan rantai, jangan dijangkar ulang
+    } else {
+      offRun = 0; errHist.length = 0; jumps++;   // lompatan nyata atau melenceng terus: jangkar ulang ke ideal
     }
   } else {
-    errHist.length = 0;                          // jangkar ulang: riwayat galat tidak berlaku lagi
-    if (consecutive) jumps++;                    // sambungan langsung tapi galat > 15 ms: lompatan jadwal
+    offRun = 0; errHist.length = 0;              // jangkar ulang: riwayat galat tidak berlaku lagi
   }
   if (when < audioCtx.currentTime + 0.005) {   // sudah lewat: buang, lebih baik hilang 40 ms
-    const lead0 = when - audioCtx.currentTime;  // negatif: seberapa jauh terlambat (margin di dashboard jadi minus)
-    if (lead0 < minLead) minLead = lead0;
     lateChunks++; lastSeq = -1;
-    if (!inLate) { inLate = true; stalls++; }   // satu episode tersendat = satu hitungan, berapa pun chunknya
+    if (!inLate) { inLate = true; stalls++; noteStall(now, gap); }   // satu episode tersendat = satu hitungan
     return;
   }
   inLate = false;
@@ -502,7 +513,7 @@ const NOSLEEP_MP4 = "data:video/mp4;base64,AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjM
 const NOSLEEP_WEBM = "data:video/webm;base64,GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAI/EU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHYTbuMU6uEElTDZ1OsggEeTbuMU6uEHFO7a1OsggIp7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsirXsYMPQkBNgI1MYXZmNjAuMTYuMTAwV0GNTGF2ZjYwLjE2LjEwMESJiECPQAAAAAAAFlSua8GuAQAAAAAAADjXgQFzxYj7MxrzDwu/cJyBACK1nIN1bmSIgQCGhVZfVlA4g4EBI+ODhAvrwgDgibCBELqBEJqBAhJUw2f8c3OgY8CAZ8iaRaOHRU5DT0RFUkSHjUxhdmY2MC4xNi4xMDBzc9ZjwItjxYj7MxrzDwu/cGfIoUWjh0VOQ09ERVJEh5RMYXZjNjAuMzEuMTAyIGxpYnZweGfIoUWjiERVUkFUSU9ORIeTMDA6MDA6MDEuMDAwMDAwMDAwAB9DtnVAhOeBAKOjgQAAgBACAJ0BKhAAEAAARwiFhYiFhIgCAgAMDWAA/v+rUICjlYEAyACxAQABEBAAGAAYWC/0AAgAAKOVgQGQALEBAAEQEAAYABhYL/QACAAAo5WBAlgAsQEAARAQABgAGFgv9AAIAACjlYEDIACxAQABEBAAGAAYWC/0AAgAABxTu2uRu4+zgQC3iveBAfGCAZ/wgQM=";
 const wake = { mode: "none", sentinel: null, video: null };
 async function acquireWake() {
-  if (NO_WAKE || wake.mode !== "none") return;
+  if (wake.mode !== "none") return;
   try {
     if (navigator.wakeLock && navigator.wakeLock.request) {
       const s = await navigator.wakeLock.request("screen");
@@ -538,14 +549,6 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
-// ---- Lag pewaktu (M6d): pewaktu 50 ms yang terlambat = jalur utama browser HP sedang sibuk -------------
-let lagMax = 0, lagLast = performance.now();
-setInterval(() => {
-  const t = performance.now(), lag = t - lagLast - 50;
-  lagLast = t;
-  if (document.visibilityState === "visible" && lag > lagMax) lagMax = lag;   // tab tersembunyi memang dilambatkan browser
-}, 50);
-
 // ---- Laporan status ke dashboard host (tiap 2 dtk) ---------------------------
 function sendStatus() {
   if (!joined || !connected || !ws || ws.readyState !== 1 || !audioCtx) return;
@@ -555,12 +558,17 @@ function sendStatus() {
     type: "status", buf_ms: buf, min_buf_ms: Number.isFinite(minLead) ? Math.round(minLead * 1000) : null,
     late: lateChunks, stalls, played: chunksPlayed, trim_ppm: trimPpm, jumps, rtt_ms: bestRtt === null ? null : Math.round(bestRtt),
     synced: synced(), streaming, vis: document.visibilityState, wake: wake.mode, ctx: audioCtx.state, reconnects,
-    lag_ms: Math.round(lagMax), test: NO_DRIFT ? (NO_WAKE ? "nodrift+nowake" : "nodrift") : (NO_WAKE ? "nowake" : "normal"),
   }));
   minLead = Infinity;                           // margin dihitung per jendela 2 dtk
-  lagMax = 0;
 }
 setInterval(sendStatus, 2000);
+
+// Pewaktu 100 ms: bila thread utama browser macet, pewaktu ini ikut terlambat. Dipakai penggolong penyebab tersendat.
+setInterval(() => {
+  const t = performance.now(), lag = t - lastTick - 100;
+  lastTick = t;
+  if (lag > 80 && document.visibilityState === "visible") lastBigLag = { t, ms: lag };
+}, 100);
 
 function renderWake() {
   const el = $("wake-line");
@@ -570,9 +578,19 @@ function renderWake() {
     : "Layar dijaga tetap menyala selama tersambung.";
 }
 
+function renderDiag() {
+  const el = $("diag-line");
+  const text = joined && stalls
+    ? `Tersendat ${stalls}×. Penyebab: jaringan/PC ${stallNet}, HP macet ${stallApp}, jadwal ${stallSched}. ` +
+      `Jeda terpanjang ${longestGap} ms, lompatan jadwal ${jumps}.`
+    : "";
+  if (el.textContent !== text) el.textContent = text;
+}
+
 function renderStream() {
   renderWake();
   renderConn();
+  renderDiag();
   const el = $("stream-line");
   if (!joined || !connected) { el.textContent = ""; return; }
   if (!lastAudioAt || performance.now() - lastAudioAt > 2000) {
@@ -685,9 +703,8 @@ function connect() {
       clearTimeout(connTimer); connTimer = null;
       if (everConnected) reconnects++;           // sambung ulang yang BERHASIL
       everConnected = true; failStreak = 0; downSince = 0; retries = 0; connected = true;
-      lastSeq = -1; nextStart = 0; errHist.length = 0;
+      lastSeq = -1; nextStart = 0; errHist.length = 0; offRun = 0; lastArrival = 0;
       applyControl(m);                           // volume/mute yang diingat host untuk perangkat ini
-      if (m.flags) applyFlags(m.flags);
       $("device-name").textContent = m.name;
       renderConn();
       startSync();                               // jam server bisa berbeda tiap sesi/reconnect: sinkron ulang dulu
@@ -697,8 +714,6 @@ function connect() {
       onClick(m);
     } else if (m.type === "control") {
       applyControl(m);
-    } else if (m.type === "flags") {
-      applyFlags(m);
     }
   };
 
@@ -967,10 +982,11 @@ function teardown() {
   joined = false; connected = false;
   releaseWake();
   lastSeq = -1; nextStart = 0; lastAudioAt = 0; inLate = false; minLead = Infinity; errHist.length = 0; trimPpm = 0;
+  offRun = 0; lastArrival = 0;
   $("join-wrap").hidden = false; $("viz-wrap").hidden = true; $("controls").hidden = true;
   $("hero").classList.remove("live");
   $("join-label").textContent = "Gabung";
-  for (const id of ["info", "stream-line", "test-line", "remote-line", "wake-line", "conn-line"]) $(id).textContent = "";
+  for (const id of ["info", "stream-line", "test-line", "remote-line", "wake-line", "conn-line", "diag-line"]) $(id).textContent = "";
   setStatus("", "Menyambung…");
 }
 
