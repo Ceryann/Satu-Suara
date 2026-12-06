@@ -45,6 +45,7 @@ td:first-child{white-space:nowrap}
 .ab input[type=checkbox]{width:1.25rem;height:1.25rem;accent-color:var(--amber)}
 #ab-stat{margin-top:.5rem;font-size:.9rem;color:var(--muted);font-variant-numeric:tabular-nums;white-space:pre-line}
 #h-out{font-weight:650;font-variant-numeric:tabular-nums;min-width:5.5rem;text-align:right}
+#host-level{margin-top:.35rem;font-size:.9rem;color:var(--muted);font-variant-numeric:tabular-nums;white-space:pre-line}
 </style>
 </head>
 <body>
@@ -62,6 +63,7 @@ td:first-child{white-space:nowrap}
   <div id="vol-host-box" hidden>
     <div class="label">Volume speaker PC</div>
     <div id="vol-host"></div>
+    <div id="host-level"></div>
   </div>
 
   <section id="delay-box" hidden>
@@ -192,8 +194,23 @@ function makeVol(base, label, max = 100) {
 
 const masterVol = makeVol({ target: "master" }, "utama");
 $("vol-master").append(masterVol.el);
-const hostVol = makeVol({ target: "host" }, "speaker PC", 200);
+const hostVol = makeVol({ target: "host" }, "speaker PC", 300);   // harus sama dengan HOST_MAX_VOLUME di server/audio.py
 $("vol-host").append(hostVol.el);
+
+// Level sinyal ke speaker PC: membedakan "sinyal dari PC memang kecil" dari "speaker/Windows yang kecil".
+function hostLevelText(h) {
+  if (!h || typeof h.peak_in_db !== "number") return "";
+  if (h.peak_in_db <= -90) return "Level speaker PC: belum ada sinyal.";
+  const d = (v) => String(v).replace("-", "\u2212") + " dBFS";
+  let t = "Puncak sinyal dari PC: " + d(h.peak_in_db) + " · ke speaker (sesudah volume): " + d(h.peak_out_db);
+  if (h.peak_in_db < -18) {
+    t += "\nSinyal dari PC kecil. Naikkan volume aplikasi sumber dan volume perangkat CABLE di Windows; slider ini hanya memperkuat.";
+  } else {
+    t += "\nSinyal dari PC normal. Jika masih pelan, naikkan volume speaker asli di Windows (Volume mixer, SatuSuara.exe).";
+  }
+  return t;
+}
+
 // Status klien: "Lancar" bila baik; bila tidak, hanya masalahnya. Detail lengkap ada di tooltip.
 function clientStatus(c, delayMs) {
   const st = c.status;
@@ -354,6 +371,7 @@ async function refresh() {
     if (s.master) masterVol.set(s.master.volume, s.master.muted);
     $("vol-host-box").hidden = !s.host_volume;
     if (s.host_volume) hostVol.set(s.host_volume.volume, s.host_volume.muted);
+    $("host-level").textContent = s.host_volume ? hostLevelText(s.host_stats) : "";
 
     const rows = $("rows");
     const seen = new Set(s.clients.map((c) => c.id));
