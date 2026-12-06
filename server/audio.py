@@ -43,13 +43,13 @@ def to_pcm16(x: np.ndarray) -> bytes:
 
 MIN_DELAY_MS = 200          # delay target yang bisa diatur dari dashboard
 MAX_DELAY_MS = 2000
-HOST_MAX_VOLUME = 300       # dinaikkan dari 200 ke 300 (300%)
-HOST_BOOST_DB = 18.0        # dinaikkan dari 12.0 ke 18.0 dB     
+HOST_MAX_VOLUME = 300       # batas slider speaker PC (%); harus sama dengan max slider di web/host.html
+HOST_BOOST_DB = 12.0        # tambahan dB untuk TIAP +100% di atas 100% (200% = +12 dB, 300% = +24 dB)
 
 
 def volume_to_gain(volume: float, muted: bool = False, max_volume: float = 100.0) -> float:
     """Skala 0..100 -> gain kuadrat (lebih sesuai pendengaran daripada linear).
-    Di atas 100 (hanya bila max_volume > 100): skala dB linear 0..HOST_BOOST_DB, sehingga tiap langkah
+    Di atas 100 (hanya bila max_volume > 100): naik HOST_BOOST_DB dB tiap +100%, sehingga tiap langkah
     slider terasa merata di telinga. Menyambung mulus di 100 (gain 1,0)."""
     if muted:
         return 0.0
