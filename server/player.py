@@ -1,5 +1,6 @@
 """Pemutar speaker host (M4): memutar audio pada play_at yang sama dengan penerima (WASAPI)."""
 import json
+import math
 import os
 import sys
 import threading
@@ -18,6 +19,7 @@ HOST_BUFFER_MS = 20     # ukuran buffer callback WASAPI; lebih besar = lebih tah
 SLIP_ON_MS = 0.3       # selisih (ms) yang mulai dikoreksi halus (merentang 1 frame per callback)
 SLIP_OFF_MS = 0.1       # berhenti mengoreksi bila selisih sudah di bawah ini (histeresis)
 OFF_WINDOW_S = 1.0      # lama riwayat (dtk) untuk menaksir waktu DAC yang stabil
+PEAK_DECAY = 0.97       # peluruhan puncak per callback (~20 ms): puncak bertahan sekitar 1 detik
 PA_OUTPUT_UNDERFLOW = 0x04
 VIRTUAL_HINTS = ("cable", "vb-audio", "virtual", "voicemeeter")
 GOOD_HINTS = ("speaker", "headphone", "earphone", "realtek", "headset")
@@ -35,6 +37,11 @@ def soft_clip(x, knee: float = 0.7):
     r = 1.0 - knee
     y[over] = np.sign(x[over]) * (knee + r * np.tanh((ax[over] - knee) / r))
     return y
+
+
+def to_db(x: float) -> float:
+    """Amplitudo 0..1 (skala penuh = 1,0) -> dBFS, dibulatkan 1 desimal. Di bawah -100 dianggap hening."""
+    return round(20.0 * math.log10(max(float(x), 1e-5)), 1)
 
 
 # ---------------------------------------------------------------- konfigurasi kecil
@@ -214,7 +221,7 @@ class HostPlayer:
         self.buffer_ms = max(5.0, min(100.0, float(buffer_ms)))
         self.offset_ms = offset_ms          # positif = putar lebih lambat (sama seperti slider HP)
         self.gain = gain
-        self.volume = 100                   # 0..100, diatur dari dashboard
+        self.volume = 100                   # 0..HOST_MAX_VOLUME, diatur dari dashboard
         self.muted = False
         self.description = ""
         self.rate = RATE
@@ -243,6 +250,8 @@ class HostPlayer:
         self.n_gap = 0                      # chunk hilang, diisi diam
         self.n_starve = 0                   # antrean habis saat memutar (wajar sekali tiap lagu berhenti)
         self._cb_max_ms = 0.0               # durasi callback terlama (meluruh pelan)
+        self._peak_in = 0.0                 # puncak sinyal dari PC (0..1), sebelum volume speaker PC
+        self._peak_out = 0.0                # puncak yang dikirim ke speaker, sesudah volume dan pembatas
 
     # ---- siklus hidup
     def start(self) -> None:
@@ -365,6 +374,7 @@ class HostPlayer:
             "gap": self.n_gap, "starve": self.n_starve,
             "jitter_ms": round(jitter, 1), "cb_max_ms": round(self._cb_max_ms, 1),
             "buffer_ms": self.buffer_ms,
+            "peak_in_db": to_db(self._peak_in), "peak_out_db": to_db(self._peak_out),
         }
 
     def _callback(self, in_data, frame_count, time_info, status):
@@ -390,6 +400,8 @@ class HostPlayer:
         n = frame_count
         self._out_frames += n
         out = np.zeros((n, self.ch), dtype=np.float32)
+        self._peak_in *= PEAK_DECAY          # puncak meluruh tiap callback, naik lagi bila ada sinyal
+        self._peak_out *= PEAK_DECAY
         with self._lock:
             if self._qframes > 0:
                 diff = t_first_ms - self._t0_ms          # >0: antrean terlalu awal
@@ -428,9 +440,13 @@ class HostPlayer:
                         self.n_slip += 1
                     self._t0_ms += consumed * 1000.0 / self.rate
                     self._aligned = True
+                    if got:
+                        self._peak_in = max(self._peak_in, float(np.abs(data).max()))
                     data = data * self.gain
                     if self.gain > 1.0:
                         data = soft_clip(data)
+                    if got:
+                        self._peak_out = max(self._peak_out, float(np.abs(data).max()))
                     if self.ch == 1:
                         out[lead_silence:lead_silence + got, 0] = data.mean(axis=1)
                     else:
