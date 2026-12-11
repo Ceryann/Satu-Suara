@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .audio import HOST_MAX_VOLUME, RATE, LinearResampler, to_stereo_f32, volume_to_gain
+from .audio import HOST_BOOST_DB, HOST_MAX_VOLUME, RATE, LinearResampler, to_stereo_f32
 
 TOL_MS = 3.0            # selisih jam yang dibiarkan; lebih dari ini antrean dikoreksi (drop/diam)
 MAX_QUEUE_S = 3
@@ -19,29 +19,28 @@ HOST_BUFFER_MS = 20     # ukuran buffer callback WASAPI; lebih besar = lebih tah
 SLIP_ON_MS = 0.3       # selisih (ms) yang mulai dikoreksi halus (merentang 1 frame per callback)
 SLIP_OFF_MS = 0.1       # berhenti mengoreksi bila selisih sudah di bawah ini (histeresis)
 OFF_WINDOW_S = 1.0      # lama riwayat (dtk) untuk menaksir waktu DAC yang stabil
-PEAK_DECAY = 0.97       # peluruhan puncak per callback (~20 ms): puncak bertahan sekitar 1 detik
 PA_OUTPUT_UNDERFLOW = 0x04
+LIMIT_CEIL = 0.97       # puncak tertinggi yang diizinkan limiter (di bawah 1,0 agar ada ruang aman)
+LIMIT_ATTACK_MS = 2.0   # lama gain turun ke level aman saat ada puncak (singkat agar tak ada yang lolos)
+LIMIT_RELEASE_S = 0.25  # lama gain pulih ke 1,0 setelah puncak lewat (pelan agar tidak "memompa")
+PEAK_DECAY = 0.97       # peluruhan pengukur puncak masukan per callback
 VIRTUAL_HINTS = ("cable", "vb-audio", "virtual", "voicemeeter")
 GOOD_HINTS = ("speaker", "headphone", "earphone", "realtek", "headset")
 BAD_HINTS = ("hdmi", "display", "digital", "spdif", "monitor", "nvidia", "amd")
 
 
-def soft_clip(x, knee: float = 0.7):
-    """Pembatas lembut untuk gain > 1: sampel di bawah 'knee' tak berubah, di atasnya dipadatkan
-    mulus mendekati 1,0 (tanpa pemotongan keras yang terdengar pecah)."""
-    ax = np.abs(x)
-    over = ax > knee
-    if not over.any():
-        return x
-    y = x.copy()
-    r = 1.0 - knee
-    y[over] = np.sign(x[over]) * (knee + r * np.tanh((ax[over] - knee) / r))
-    return y
-
-
-def to_db(x: float) -> float:
-    """Amplitudo 0..1 (skala penuh = 1,0) -> dBFS, dibulatkan 1 desimal. Di bawah -100 dianggap hening."""
-    return round(20.0 * math.log10(max(float(x), 1e-5)), 1)
+def host_gain(volume: float, muted: bool = False) -> float:
+    """Skala slider speaker PC (0..HOST_MAX_VOLUME) -> gain.
+    0..100: kuadrat (lebih sesuai pendengaran). Di atas 100: dB linear, 100 -> 0 dB sampai
+    HOST_MAX_VOLUME -> +HOST_BOOST_DB, jadi 200% = +9 dB dan 300% = +18 dB bila maks 300.
+    Menyambung mulus di 100 (gain 1,0)."""
+    if muted:
+        return 0.0
+    v = max(0.0, min(float(HOST_MAX_VOLUME), float(volume)))
+    if v <= 100.0:
+        return (v / 100.0) ** 2
+    span = max(1.0, float(HOST_MAX_VOLUME) - 100.0)
+    return 10.0 ** ((v - 100.0) / span * HOST_BOOST_DB / 20.0)
 
 
 # ---------------------------------------------------------------- konfigurasi kecil
@@ -241,6 +240,9 @@ class HostPlayer:
         # masuk callback (GIL, penjadwal Windows) hanya menambah, jadi diambil persentil rendah.
         self._off_hist = deque(maxlen=max(20, int(OFF_WINDOW_S * 1000.0 / self.buffer_ms)))
         self._out_frames = 0                # frame keluaran sejak stream dibuka (termasuk diam)
+        # limiter dan pengukur level
+        self._lim_gain = 1.0                # gain limiter saat ini (1,0 = tidak mengurangi)
+        self._pk_in = 0.0                   # puncak sinyal masukan sebelum gain (0..1), meluruh pelan
         # penghitung diagnostik (tampil di dashboard)
         self.n_underflow = 0                # PortAudio melapor callback terlambat (suara putus)
         self.n_correct = 0                  # koreksi drift KASAR (potong/diam, selisih > TOL_MS) setelah antrean selaras
@@ -249,9 +251,8 @@ class HostPlayer:
         self.n_late = 0                     # chunk datang terlambat dan dibuang
         self.n_gap = 0                      # chunk hilang, diisi diam
         self.n_starve = 0                   # antrean habis saat memutar (wajar sekali tiap lagu berhenti)
+        self.n_limit = 0                    # jumlah callback yang puncaknya ditekan limiter
         self._cb_max_ms = 0.0               # durasi callback terlama (meluruh pelan)
-        self._peak_in = 0.0                 # puncak sinyal dari PC (0..1), sebelum volume speaker PC
-        self._peak_out = 0.0                # puncak yang dikirim ke speaker, sesudah volume dan pembatas
 
     # ---- siklus hidup
     def start(self) -> None:
@@ -297,7 +298,7 @@ class HostPlayer:
             self.volume = int(max(0, min(HOST_MAX_VOLUME, volume)))
         if muted is not None:
             self.muted = bool(muted)
-        self.gain = volume_to_gain(self.volume, self.muted, HOST_MAX_VOLUME)
+        self.gain = host_gain(self.volume, self.muted)
 
     def set_offset(self, ms: float) -> None:
         """Ubah offset saat berjalan. Selaraskan ulang presisi agar langkah di bawah TOL_MS pun berlaku."""
@@ -363,6 +364,34 @@ class HostPlayer:
         h = sorted(self._off_hist)
         return h[len(h) // 10]
 
+    def _limit(self, data):
+        """Limiter dengan attack/release. Puncak di atas LIMIT_CEIL ditekan lewat gain yang turun cepat
+        (LIMIT_ATTACK_MS) lalu pulih pelan (LIMIT_RELEASE_S), jadi boost besar terdengar dikompres, bukan
+        dipotong. Pemotongan keras ±1,0 hanya jaring pengaman untuk beberapa sampel di awal attack."""
+        n = len(data)
+        if n == 0:
+            return data
+        prev = self._lim_gain
+        peak = float(np.abs(data).max())
+        target = 1.0 if peak <= LIMIT_CEIL else LIMIT_CEIL / peak
+        if target >= 1.0 and prev >= 0.999:
+            self._lim_gain = 1.0
+            return data                                    # jalur cepat: tidak ada yang perlu dibatasi
+        if target < prev:                                  # attack: turun ke target dalam ~LIMIT_ATTACK_MS
+            na = max(1, min(n, int(self.rate * LIMIT_ATTACK_MS / 1000.0)))
+            env = np.full(n, target, dtype=np.float32)
+            env[:na] = np.linspace(prev, target, na, dtype=np.float32)
+            new = target
+            self.n_limit += 1
+        else:                                              # release: naik pelan, tidak melewati target
+            rel = 1.0 - math.exp(-n / (self.rate * LIMIT_RELEASE_S))
+            new = min(target, prev + max((1.0 - prev) * rel, 0.002))
+            if new >= 0.999:
+                new = 1.0
+            env = np.linspace(prev, new, n, dtype=np.float32)
+        self._lim_gain = new
+        return np.clip(data * env[:, None], -1.0, 1.0)
+
     def stats(self) -> dict:
         try:
             h = sorted(self._off_hist)
@@ -374,7 +403,10 @@ class HostPlayer:
             "gap": self.n_gap, "starve": self.n_starve,
             "jitter_ms": round(jitter, 1), "cb_max_ms": round(self._cb_max_ms, 1),
             "buffer_ms": self.buffer_ms,
-            "peak_in_db": to_db(self._peak_in), "peak_out_db": to_db(self._peak_out),
+            # level sinyal MASUKAN (sebelum gain host): sehat bila puncak musik keras mendekati -6..0 dB
+            "peak_in_db": round(20.0 * math.log10(max(self._pk_in, 1e-5)), 1),
+            "limiter_db": round(20.0 * math.log10(max(self._lim_gain, 1e-5)), 1),   # 0 = limiter diam
+            "limited": self.n_limit,
         }
 
     def _callback(self, in_data, frame_count, time_info, status):
@@ -400,8 +432,6 @@ class HostPlayer:
         n = frame_count
         self._out_frames += n
         out = np.zeros((n, self.ch), dtype=np.float32)
-        self._peak_in *= PEAK_DECAY          # puncak meluruh tiap callback, naik lagi bila ada sinyal
-        self._peak_out *= PEAK_DECAY
         with self._lock:
             if self._qframes > 0:
                 diff = t_first_ms - self._t0_ms          # >0: antrean terlalu awal
@@ -440,13 +470,10 @@ class HostPlayer:
                         self.n_slip += 1
                     self._t0_ms += consumed * 1000.0 / self.rate
                     self._aligned = True
-                    if got:
-                        self._peak_in = max(self._peak_in, float(np.abs(data).max()))
+                    if len(data):                                    # ukur level masukan sebelum gain host
+                        self._pk_in = max(float(np.abs(data).max()), self._pk_in * PEAK_DECAY)
                     data = data * self.gain
-                    if self.gain > 1.0:
-                        data = soft_clip(data)
-                    if got:
-                        self._peak_out = max(self._peak_out, float(np.abs(data).max()))
+                    data = self._limit(data)
                     if self.ch == 1:
                         out[lead_silence:lead_silence + got, 0] = data.mean(axis=1)
                     else:
@@ -455,6 +482,7 @@ class HostPlayer:
                         self.n_starve += 1               # antrean habis di tengah buffer
             else:
                 self._aligned = False                    # antrean kosong (underrun): selaraskan ulang nanti
+                self._pk_in *= PEAK_DECAY
         dur = (time.perf_counter() - t_now) * 1000.0
         self._cb_max_ms = max(dur, self._cb_max_ms * 0.995)
         return (out.tobytes(), self._cont)
