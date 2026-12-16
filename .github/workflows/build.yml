@@ -47,13 +47,13 @@ jobs:
           for ($i = 0; $i -lt 40; $i++) {
             Start-Sleep -Seconds 1
             try {
-              $r = Invoke-WebRequest -Uri "http://127.0.0.1:8765/" -UseBasicParsing
+              $r = Invoke-WebRequest -Uri "http://127.0.0.1:8841/" -UseBasicParsing
               if ($r.StatusCode -eq 200 -and $r.Content -match "SatuSuara") { $ok = $true; break }
             } catch { }
           }
           Start-Sleep -Seconds 2
           $state = $null
-          try { $state = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/host/state" } catch { }
+          try { $state = Invoke-RestMethod -Uri "http://127.0.0.1:8841/api/host/state" } catch { }
           Write-Host "---- stdout"; Get-Content smoke.out -ErrorAction SilentlyContinue
           Write-Host "---- stderr"; Get-Content smoke.err -ErrorAction SilentlyContinue
           Stop-Process -Name SatuSuara -Force -ErrorAction SilentlyContinue
