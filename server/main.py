@@ -18,7 +18,7 @@ from .session import Session
 from .sync import ClickTest
 from .ws import DEFAULT_DELAY_MS, ClientManager, make_ws_router, reap_loop
 
-DEFAULT_PORT = 8765
+DEFAULT_PORT = 8841
 BASE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
 WEB_DIR = BASE_DIR / "web"
 NO_STORE = {"Cache-Control": "no-store"}
