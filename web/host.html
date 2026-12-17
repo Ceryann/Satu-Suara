@@ -41,9 +41,6 @@ td .volrow input[type=range]{min-width:5rem;height:2rem}
 td:first-child{white-space:nowrap}
 .offrow{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap}
 .offrow input[type=range]{flex:1;min-width:10rem;height:2.5rem;accent-color:var(--amber)}
-.ab label{display:flex;align-items:center;gap:.6rem;margin:.35rem 0;cursor:pointer}
-.ab input[type=checkbox]{width:1.25rem;height:1.25rem;accent-color:var(--amber)}
-#ab-stat{margin-top:.5rem;font-size:.9rem;color:var(--muted);font-variant-numeric:tabular-nums;white-space:pre-line}
 #h-out{font-weight:650;font-variant-numeric:tabular-nums;min-width:5.5rem;text-align:right}
 #host-level{margin-top:.35rem;font-size:.9rem;color:var(--muted);font-variant-numeric:tabular-nums;white-space:pre-line}
 </style>
@@ -92,13 +89,6 @@ td:first-child{white-space:nowrap}
       <button id="h-p5" type="button" aria-label="Tambah 5 milidetik">+5</button>
       <output id="h-out" for="h-off">0 ms</output>
     </div>
-  </section>
-
-  <section class="ab" id="ab-box">
-    <div class="label">Uji A/B di HP (sementara, untuk mencari penyebab tersendat)</div>
-    <label><input type="checkbox" id="ab-nowake"> Matikan video layar-menyala di HP</label>
-    <label><input type="checkbox" id="ab-nodrift"> Matikan koreksi drift di HP</label>
-    <div id="ab-stat">Putar musik; laju tersendat dihitung otomatis per mode.</div>
   </section>
 
   <div class="label">Tes sinkron</div>
@@ -235,7 +225,6 @@ function clientStatus(c, delayMs) {
     detail.push("lag HP " + st.lag_ms + " ms");
     if (st.lag_ms > 250 && st.vis === "visible") { issues.push("HP sibuk"); raise("warn"); }
   }
-  if (st.test && st.test !== "normal") detail.push("uji: " + st.test);
   if (st.reconnects) detail.push("sambung ulang " + st.reconnects + "×");
   if (st.trim_ppm) detail.push("koreksi drift " + (st.trim_ppm > 0 ? "+" : "") + st.trim_ppm + " ppm");
   if (st.jumps) detail.push("lompatan jadwal " + st.jumps + "×");
@@ -243,40 +232,6 @@ function clientStatus(c, delayMs) {
 }
 
 const clientRows = new Map();                     // id -> {tr, cells, vol}
-
-// ---- Uji A/B (M6e): laju tersendat per mode, dihitung dari laporan klien selama audio mengalir
-const abTrack = new Map();                         // nama perangkat -> {last, t, modes: {mode: {sec, n}}}
-function trackStalls(c) {
-  const st = c.status;
-  if (!st || c.status_age_s == null || c.status_age_s > 6 || st.streaming !== true || st.vis === "hidden") return;
-  const now = Date.now(), n = st.stalls || 0;
-  let r = abTrack.get(c.name);
-  if (!r) { abTrack.set(c.name, { last: n, t: now, modes: {} }); return; }
-  const dt = (now - r.t) / 1000, d = Math.max(0, n - r.last);
-  r.last = n; r.t = now;
-  if (dt <= 0 || dt > 10) return;                  // lompatan waktu (dashboard dibekukan): jangan dihitung
-  const m = st.test || "normal", e = r.modes[m] || (r.modes[m] = { sec: 0, n: 0 });
-  e.sec += dt; e.n += d;
-}
-const MODE_NAME = { normal: "normal", nodrift: "tanpa drift", nowake: "tanpa video", "nodrift+nowake": "tanpa drift + tanpa video" };
-function abText() {
-  const lines = [];
-  for (const [name, r] of abTrack) {
-    for (const [m, e] of Object.entries(r.modes)) {
-      if (e.sec < 10) continue;
-      const min = e.sec / 60;
-      lines.push(`${name}, ${MODE_NAME[m] || m}: ${e.n} tersendat dalam ${min < 1 ? Math.round(e.sec) + " dtk" : min.toFixed(1) + " mnt"}` + (min >= 0.5 ? ` (${(e.n / min).toFixed(1)} per mnt)` : ""));
-    }
-  }
-  return lines.length ? lines.join("\n") : "Putar musik; laju tersendat dihitung otomatis per mode.";
-}
-async function postFlags(payload) {
-  try {
-    await fetch("/api/host/testflags", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-  } catch (e) { /* server berhenti */ }
-}
-$("ab-nowake").addEventListener("change", (e) => postFlags({ nowake: e.target.checked }));
-$("ab-nodrift").addEventListener("change", (e) => postFlags({ nodrift: e.target.checked }));
 
 function sendOffset(v) {
   pendingValue = v;
@@ -405,12 +360,6 @@ async function refresh() {
       row.cells[5].title = st.detail;
       row.vol.set(c.volume, c.muted);
     }
-    if (s.test_flags) {                            // sinkronkan kotak centang, kecuali yang sedang dipakai
-      if (document.activeElement !== $("ab-nowake")) $("ab-nowake").checked = !!s.test_flags.nowake;
-      if (document.activeElement !== $("ab-nodrift")) $("ab-nodrift").checked = !!s.test_flags.nodrift;
-    }
-    for (const c of s.clients) trackStalls(c);
-    $("ab-stat").textContent = abText();
     $("empty-row").hidden = s.clients.length > 0;
     $("kick-all").hidden = s.clients.length === 0;
   } catch (e) { /* server berhenti */ }
