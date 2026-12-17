@@ -172,24 +172,7 @@ def create_app(session: Session, manager: ClientManager, click_test: ClickTest,
                        if engine is not None else None),
             "host_volume": ({"volume": engine.host_player.volume, "muted": engine.host_player.muted}
                             if host_play else None),
-            "test_flags": manager.flags,
         }, headers=NO_STORE)
-
-    @app.post("/api/host/testflags")
-    async def host_testflags(request: Request):
-        """Uji A/B sementara di semua HP: {"nodrift": bool, "nowake": bool} (salah satu atau keduanya)."""
-        if not is_local(request):
-            return PlainTextResponse("Hanya dari PC host.", status_code=403)
-        try:
-            data = await request.json()
-            if not isinstance(data, dict):
-                raise ValueError
-            vals = {k: data.get(k) for k in ("nodrift", "nowake")}
-            if all(v is None for v in vals.values()) or any(v is not None and not isinstance(v, bool) for v in vals.values()):
-                raise ValueError
-        except Exception:
-            return JSONResponse({"error": "nodrift_atau_nowake_boolean_diperlukan"}, status_code=400, headers=NO_STORE)
-        return JSONResponse(manager.set_flags(**vals), headers=NO_STORE)
 
     @app.post("/api/host/offset")
     async def host_offset(request: Request):
