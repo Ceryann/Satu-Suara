@@ -31,6 +31,7 @@ jobs:
         run: |
           pyinstaller --noconfirm --onefile --console `
             --name SatuSuara `
+            --icon SatuSuara.ico `
             --add-data "web;web" `
             --collect-submodules uvicorn `
             --collect-all pyaudiowpatch `
