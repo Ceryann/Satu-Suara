@@ -30,7 +30,8 @@ _STATUS_NUM = {"buf_ms": (0, 600000), "min_buf_ms": (-60000, 600000), "late": (0
                "played": (0, 10**9), "rtt_ms": (0, 600000), "reconnects": (0, 10**6),
                "trim_ppm": (-100000, 100000), "jumps": (0, 10**9), "lag_ms": (0, 600000)}
 _STATUS_ENUM = {"vis": {"visible", "hidden"}, "wake": {"api", "video", "none"},
-                "ctx": {"running", "suspended", "interrupted", "closed"}}
+                "ctx": {"running", "suspended", "interrupted", "closed"},
+                "test": {"normal", "nodrift", "nowake", "nodrift+nowake"}}
 
 
 def clean_status(msg: dict) -> dict:
@@ -99,6 +100,17 @@ class ClientManager:
         self._names: dict[str, str] = {}   # device_id -> nama, agar nama tetap saat reconnect
         self._controls: dict[str, dict] = {}   # device_id -> {volume, muted}, tetap saat reconnect
         self.delay_ms = DEFAULT_DELAY_MS       # delay target saat ini (diubah oleh AudioEngine.set_delay)
+        self.flags = {"nodrift": False, "nowake": False}   # uji A/B sementara (M6e): hanya sesi ini, tidak disimpan
+
+    def set_flags(self, nodrift=None, nowake=None) -> dict:
+        if nodrift is not None:
+            self.flags["nodrift"] = bool(nodrift)
+        if nowake is not None:
+            self.flags["nowake"] = bool(nowake)
+        msg = {"type": "flags", **self.flags}
+        for c in list(self._clients.values()):
+            c.send_json(msg)
+        return dict(self.flags)
 
     def add(self, ws, ua: str, ip: str, device_id: str | None, name: str | None) -> Client:
         kind = detect_kind(ua)
@@ -251,6 +263,7 @@ def make_ws_router(session, manager: ClientManager, click_test) -> APIRouter:
                 "format": FORMAT,
                 "chunk_ms": CHUNK_MS,
                 "delay_ms": manager.delay_ms,
+                "flags": manager.flags,
                 "volume": client.volume,
                 "muted": client.muted,
             })
