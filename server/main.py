@@ -10,7 +10,7 @@ from pathlib import Path
 import qrcode
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 
 from .audio import HOST_MAX_VOLUME, MAX_DELAY_MS, MIN_DELAY_MS, AudioEngine, LoopbackSource, ToneSource
 from .player import HOST_BUFFER_MS, HostPlayer, HostPlan, load_config, plan_host, print_devices, save_config
@@ -22,6 +22,7 @@ DEFAULT_PORT = 8841
 BASE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
 WEB_DIR = BASE_DIR / "web"
 NO_STORE = {"Cache-Control": "no-store"}
+ICON_CACHE = {"Cache-Control": "public, max-age=86400"}     # ikon jarang berubah: boleh disimpan browser
 LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
 
@@ -89,6 +90,14 @@ def read_page(name: str) -> HTMLResponse:
     return HTMLResponse((WEB_DIR / name).read_text(encoding="utf-8"), headers=NO_STORE)
 
 
+def read_icon(name: str, media_type: str) -> Response:
+    """Ikon dari folder web. Tidak ada berkasnya: 404 biasa, bukan galat server."""
+    path = WEB_DIR / name
+    if not path.is_file():
+        return Response(status_code=404)
+    return Response(path.read_bytes(), media_type=media_type, headers=ICON_CACHE)
+
+
 def mode_label(engine: AudioEngine | None) -> str:
     if engine is None:
         return "Tanpa audio (hanya Tes Bunyi)"
@@ -133,6 +142,16 @@ def create_app(session: Session, manager: ClientManager, click_test: ClickTest,
     async def client_page():
         return read_page("client.html")
 
+    # Browser meminta alamat ini sendiri (tab, layar utama HP), jadi halaman tidak perlu tag <link>.
+    @app.get("/favicon.ico")
+    async def favicon():
+        return read_icon("favicon.ico", "image/x-icon")
+
+    @app.get("/apple-touch-icon.png")
+    @app.get("/apple-touch-icon-precomposed.png")
+    async def apple_touch_icon():
+        return read_icon("apple-touch-icon.png", "image/png")
+
     @app.get("/api/join")
     async def join(request: Request, code: str = ""):
         who = request.client.host if request.client else "?"
@@ -172,7 +191,24 @@ def create_app(session: Session, manager: ClientManager, click_test: ClickTest,
                        if engine is not None else None),
             "host_volume": ({"volume": engine.host_player.volume, "muted": engine.host_player.muted}
                             if host_play else None),
+            "test_flags": manager.flags,
         }, headers=NO_STORE)
+
+    @app.post("/api/host/testflags")
+    async def host_testflags(request: Request):
+        """Uji A/B sementara di semua HP: {"nodrift": bool, "nowake": bool} (salah satu atau keduanya)."""
+        if not is_local(request):
+            return PlainTextResponse("Hanya dari PC host.", status_code=403)
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                raise ValueError
+            vals = {k: data.get(k) for k in ("nodrift", "nowake")}
+            if all(v is None for v in vals.values()) or any(v is not None and not isinstance(v, bool) for v in vals.values()):
+                raise ValueError
+        except Exception:
+            return JSONResponse({"error": "nodrift_atau_nowake_boolean_diperlukan"}, status_code=400, headers=NO_STORE)
+        return JSONResponse(manager.set_flags(**vals), headers=NO_STORE)
 
     @app.post("/api/host/offset")
     async def host_offset(request: Request):
