@@ -49,6 +49,25 @@ jobs:
                       ".m": [r"^[ \t]*function\s+(?:.*=\s*)?(\w+)"],
                       ".sql": [r"(?i)^\s*create\s+(?:or\s+replace\s+)?(?:table|view|procedure|function|trigger)\s+(?:if\s+not\s+exists\s+)?(\w+)"]}
 
+          def is_test_file(path: str) -> bool:
+              parts = Path(path).parts
+              name = Path(path).name.lower()
+              return ("tests" in parts or "test" in parts or "__tests__" in parts
+                      or name.startswith("test_") or ".test." in name or ".spec." in name)
+
+          def trim_doc(text: str, limit: int = 100) -> str:
+              line = " ".join((text or "").strip().splitlines()[0].split()) if (text or "").strip() else ""
+              if len(line) <= limit:
+                  return line
+              cut = line[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-")
+              return (cut or line[:limit]) + "…"
+
+          def git_rev() -> str:
+              try:
+                  return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"]).decode().strip()
+              except Exception:
+                  return "unknown"
+
           files = {}
           for f in subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0"):
               p = Path(f)
@@ -60,37 +79,70 @@ jobs:
               if b"\0" not in data[:4000]:
                   files[f] = data.decode("utf-8", "replace")
 
-          symbols = defaultdict(list)    # file -> [(nama, tanda tangan, baris)]
+          symbols = defaultdict(list)       # file -> [(nama, tanda tangan, baris)]
+          module_docs = {}                  # file -> ringkasan docstring modul
+          entrypoints = []                  # file yang punya __main__
           raw_imports = defaultdict(set)
-          calls = defaultdict(set)       # (file, pemanggil) -> nama yang dipanggil
+          py_import_map = defaultdict(dict) # file -> {alias_lokal: (modul_path, nama_simbol_atau_None)}
+          py_calls = defaultdict(list)      # (file, pemanggil) -> [(obj_or_None, attr_or_name)]
+          other_calls = defaultdict(set)    # (file, pemanggil) -> set(name)
 
           def parse_python(f, text):
               tree = ast.parse(text)
+              mdoc = trim_doc(ast.get_docstring(tree), 120)
+              if mdoc:
+                  module_docs[f] = mdoc
+
+              for n in tree.body:
+                  if isinstance(n, ast.If):
+                      cond = ast.unparse(n.test)
+                      if "__name__" in cond and "__main__" in cond:
+                          entrypoints.append(f)
+
               def add(n, owner=""):
                   if isinstance(n, ast.ClassDef):
-                      symbols[f].append((n.name, f"class {n.name}", f"L{n.lineno}-{n.end_lineno}"))
+                      fields = []
+                      for m in n.body:
+                          if isinstance(m, ast.AnnAssign) and isinstance(m.target, ast.Name):
+                              fields.append(f"{m.target.id}: {ast.unparse(m.annotation)}")
+                      doc = trim_doc(ast.get_docstring(n), 90)
+                      field_str = f"({', '.join(fields[:6])}{'…' if len(fields) > 6 else ''})" if fields else ""
+                      sig = f"class {n.name}{field_str}" + (f"  # {doc}" if doc else "")
+                      symbols[f].append((n.name, sig, f"L{n.lineno}-{n.end_lineno}"))
                       for m in n.body:
                           add(m, n.name + ".")
                   elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                      doc = (ast.get_docstring(n) or "").strip().split("\n")[0][:70]
-                      sig = f"{owner}{n.name}({ast.unparse(n.args)})" + (f"  # {doc}" if doc else "")
+                      doc = trim_doc(ast.get_docstring(n), 95)
+                      ret = f" -> {ast.unparse(n.returns)}" if n.returns else ""
+                      sig = f"{owner}{n.name}({ast.unparse(n.args)}){ret}" + (f"  # {doc}" if doc else "")
                       symbols[f].append((n.name, sig, f"L{n.lineno}-{n.end_lineno}"))
                       for c in ast.walk(n):
                           if isinstance(c, ast.Call):
-                              name = getattr(c.func, "id", getattr(c.func, "attr", None))
-                              if name:
-                                  calls[(f, owner + n.name)].add(name)
+                              if isinstance(c.func, ast.Name):
+                                  py_calls[(f, owner + n.name)].append((None, c.func.id))
+                              elif isinstance(c.func, ast.Attribute) and isinstance(c.func.value, ast.Name):
+                                  py_calls[(f, owner + n.name)].append((c.func.value.id, c.func.attr))
               for n in tree.body:
                   add(n)
               for n in ast.walk(tree):
                   if isinstance(n, ast.Import):
-                      raw_imports[f].update(a.name.replace(".", "/") for a in n.names)
+                      for a in n.names:
+                          mod = a.name.replace(".", "/")
+                          raw_imports[f].add(mod)
+                          alias = a.asname or a.name.split(".")[0]
+                          py_import_map[f][alias] = (mod, None)
                   elif isinstance(n, ast.ImportFrom):
                       base = (n.module or "").replace(".", "/")
                       if n.level:
                           base = posixpath.normpath(posixpath.join(posixpath.dirname(f), *[".."] * (n.level - 1), base))
                       raw_imports[f].add(base)
-                      raw_imports[f].update(posixpath.join(base, a.name) for a in n.names)
+                      for a in n.names:
+                          if a.name == "*":
+                              continue
+                          full = posixpath.join(base, a.name)
+                          raw_imports[f].add(full)
+                          alias = a.asname or a.name
+                          py_import_map[f][alias] = (base, a.name)
 
           for f, text in files.items():
               ext = Path(f).suffix.lower()
@@ -107,12 +159,14 @@ jobs:
                       found.append((line, m.group(1), " ".join(m.group().split())[:120]))
               symbols[f] = [(n, s, f"L{l}") for l, n, s in sorted(found)]
               if ext in PATTERNS:
-                  calls[(f, "")].update(re.findall(r"\b([A-Za-z_]\w{3,})\s*\(", text))
+                  other_calls[(f, "")].update(re.findall(r"\b([A-Za-z_]\w{3,})\s*\(", text))
                   for pat in (r"""(?:from|import|require|include|require_once|include_once|part)\s*\(?\s*['"]([^'"\n]+)['"]""",
                               r"""#include\s+"([^"]+)\"""", r"^\s*(?:import|use)\s+([\w.\\]+)\s*;?\s*$"):
                       raw_imports[f].update(re.findall(pat, text, re.M))
 
           def resolve(src, imp):
+              if not imp:
+                  return None
               if imp.startswith("package:"):
                   imp = "lib/" + imp.split("/", 1)[-1]
               imp = imp.replace("\\", "/")
@@ -128,6 +182,7 @@ jobs:
                   hits = [x for x in files if x.endswith("/" + imp + e)]
                   if len(hits) == 1:
                       return hits[0]
+              return None
 
           edges = {}   # (dari, ke) -> jenis
           for f, imps in raw_imports.items():
@@ -136,12 +191,36 @@ jobs:
                   if target and target != f:
                       edges[(f, target)] = "import"
 
+          sym_names_by_file = {f: {name for name, _, _ in syms} for f, syms in symbols.items()}
+          call_lines = defaultdict(set)
+
+          # Resolusi panggilan Python berbasis import nyata (menghindari false positive seperti pd.Index.normalize)
+          for (f, caller), clist in py_calls.items():
+              imap = py_import_map.get(f, {})
+              for obj, name in clist:
+                  if obj is None:
+                      if name in imap:
+                          mod, orig = imap[name]
+                          target = resolve(f, mod)
+                          sym = orig or name
+                          if target and target != f and sym in sym_names_by_file.get(target, set()):
+                              edges.setdefault((f, target), "panggil")
+                              call_lines[f].add(f"{caller} -> {target}:{sym}")
+                  else:
+                      if obj in imap:
+                          mod, orig = imap[obj]
+                          target = resolve(f, posixpath.join(mod, orig) if orig else mod)
+                          if target and target != f and name in sym_names_by_file.get(target, set()):
+                              edges.setdefault((f, target), "panggil")
+                              call_lines[f].add(f"{caller} -> {target}:{name}")
+
+          # Resolusi panggilan non-Python (heuristik nama unik)
           owners = defaultdict(set)
           for f, syms in symbols.items():
-              for name, _, _ in syms:
-                  owners[name].add(f)
-          call_lines = defaultdict(set)
-          for (f, caller), names in calls.items():
+              if not f.endswith(".py"):
+                  for name, _, _ in syms:
+                      owners[name].add(f)
+          for (f, caller), names in other_calls.items():
               for name in names:
                   where = owners.get(name, set())
                   if len(where) == 1 and not name.startswith("__"):
@@ -156,24 +235,105 @@ jobs:
               uses[a].add(b)
               used_by[b].add(a)
 
+          prod_files = sorted(f for f in files if not is_test_file(f))
+          test_files = sorted(f for f in files if is_test_file(f))
+          prod_set = set(prod_files)
+
+          # Deteksi siklus impor pada kode produksi
+          def find_cycles(nodes, adj):
+              state, stack, cycles = {}, [], []
+              seen = set()
+              def dfs(u):
+                  state[u] = 1
+                  stack.append(u)
+                  for v in sorted(adj.get(u, ())):
+                      if v not in nodes:
+                          continue
+                      if state.get(v, 0) == 0:
+                          dfs(v)
+                      elif state.get(v) == 1:
+                          cyc = stack[stack.index(v):]
+                          key = tuple(sorted(cyc))
+                          if key not in seen:
+                              seen.add(key)
+                              cycles.append(cyc + [v])
+                  stack.pop()
+                  state[u] = 2
+              for n in sorted(nodes):
+                  if state.get(n, 0) == 0:
+                      dfs(n)
+              return cycles
+
+          cycles = find_cycles(prod_set, uses)
+
           def block(title, lines):
               return f"\n## {title}\n" + "\n".join(lines) + "\n"
 
-          parts = ["# Peta Repo\n\nDibuat otomatis. Relasi antarfile adalah perkiraan dari analisis kode. "
-                   "Untuk detail, minta file dan rentang baris yang disebut di sini.\n"]
+          parts = [
+              f"# Peta Repo\n\n"
+              f"Dibuat otomatis dari commit `{git_rev()}` ({len(prod_files)} file utama, {len(test_files)} file tes, {len(edges)} relasi). "
+              f"Untuk detail implementasi, baca file dan rentang baris yang disebut di sini.\n"
+          ]
           for f, t in files.items():
               if f.lower() == "readme.md":
                   parts.append(block("Cuplikan README", [t[:1200]]))
-          core = sorted(used_by, key=lambda f: (-len(used_by[f]), f))[:10]
-          parts.append(block("File inti (paling banyak dipakai)", [f"- {f}: dipakai {len(used_by[f])} file" for f in core]))
-          parts.append(block("Daftar file (baris)", [f"- {f} ({len(t.splitlines())})" for f, t in files.items()]))
-          parts.append(block("Relasi antarfile", [f"- {a} -> {', '.join(sorted(uses[a]))}" for a in sorted(uses)]))
-          order = sorted(files, key=lambda f: (-len(used_by[f]), f))
+
+          # File inti dihitung dari pemakai produksi (plus jumlah tes)
+          core = sorted(
+              [f for f in prod_files if used_by[f]],
+              key=lambda f: (-len(used_by[f] & prod_set), -len(used_by[f]), f)
+          )[:10]
+          core_lines = []
+          for f in core:
+              p_cnt = len(used_by[f] & prod_set)
+              t_cnt = len(used_by[f] - prod_set)
+              extra = f" (+{t_cnt} tes)" if t_cnt else ""
+              core_lines.append(f"- {f}: dipakai {p_cnt} file utama{extra}")
+          if core_lines:
+              parts.append(block("File inti (paling banyak dipakai)", core_lines))
+
+          if entrypoints:
+              parts.append(block("Entrypoint CLI (`__main__`)", [f"- {f}" for f in sorted(entrypoints)]))
+
+          if cycles:
+              parts.append(block("Siklus ketergantungan (perlu perhatian)", [f"- {' -> '.join(c)}" for c in cycles]))
+          else:
+              parts.append(block("Siklus ketergantungan", ["- Tidak ada siklus impor antarfile utama."]))
+
+          # Ringkasan file utama & tes
+          parts.append(block(
+              "Daftar file utama (baris)",
+              [f"- {f} ({len(files[f].splitlines())})" + (f" — {module_docs[f]}" if f in module_docs else "")
+               for f in prod_files]
+          ))
+
+          prod_rel = [f"- {a} -> {', '.join(sorted(uses[a] & prod_set))}"
+                      for a in prod_files if uses[a] & prod_set]
+          if prod_rel:
+              parts.append(block("Relasi antarfile utama", prod_rel))
+
+          # Detail simbol hanya untuk file utama (supaya hemat token & tidak terpotong)
+          order = sorted(prod_files, key=lambda f: (-len(used_by[f] & prod_set), f))
           for f in order:
               if symbols[f]:
-                  lines = [f"- {l} {s}" for _, s, l in symbols[f][:60]]
-                  lines += [f"- panggil: {c}" for c in sorted(call_lines[f])[:25]]
+                  lines = []
+                  if f in module_docs:
+                      lines.append(f"> {module_docs[f]}")
+                  lines += [f"- {l} {s}" for _, s, l in symbols[f][:80]]
+                  lines += [f"- panggil: {c}" for c in sorted(call_lines[f])[:30]]
                   parts.append(block(f, lines))
+
+          # Ringkasan padat untuk tes (file, jumlah tes, modul yang diuji)
+          if test_files:
+              t_lines = []
+              for f in test_files:
+                  n_lines = len(files[f].splitlines())
+                  n_tests = sum(1 for name, _, _ in symbols[f] if name.startswith("test_"))
+                  targets = sorted(uses[f] & prod_set)
+                  t_info = f", {n_tests} tes" if n_tests else ""
+                  tgt_info = f" -> {', '.join(targets)}" if targets else ""
+                  t_lines.append(f"- {f} ({n_lines} baris{t_info}){tgt_info}")
+              parts.append(block("Ringkasan tes", t_lines))
 
           md, skipped = "", 0
           for part in parts:
@@ -185,37 +345,67 @@ jobs:
           if skipped:
               md += f"\n> {skipped} bagian dilewati (lihat graph.json, atau naikkan MAX_TOKENS).\n"
 
-          graph = {"nodes": [{"id": f, "simbol": [f"{l} {s}" for _, s, l in symbols[f]]} for f in files],
-                   "edges": [{"from": a, "to": b, "jenis": k} for (a, b), k in sorted(edges.items())]}
+          graph = {
+              "commit": git_rev(),
+              "nodes": [
+                  {
+                      "id": f,
+                      "is_test": is_test_file(f),
+                      "lines": len(files[f].splitlines()),
+                      "doc": module_docs.get(f, ""),
+                      "simbol": [f"{l} {s}" for _, s, l in symbols[f]],
+                  }
+                  for f in sorted(files)
+              ],
+              "edges": [{"from": a, "to": b, "jenis": k} for (a, b), k in sorted(edges.items())],
+          }
           data = SECRET.sub(r"\1***", json.dumps(graph, ensure_ascii=False, separators=(",", ":")))
 
           page = """<!doctype html><meta charset="utf-8">
           <meta name="viewport" content="width=device-width,initial-scale=1"><title>Peta Repo</title>
           <script src="https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js"></script>
-          <style>body{margin:0;font:14px sans-serif}#g{height:65vh;border-bottom:1px solid #ccc}
-          input{width:100%;box-sizing:border-box;padding:10px}pre{margin:10px;white-space:pre-wrap}</style>
-          <input id="q" placeholder="Cari nama file atau fungsi, lalu tekan Enter"><div id="g"></div>
-          <pre id="info">Klik sebuah titik.</pre>
+          <style>body{margin:0;font:14px sans-serif}#bar{display:flex;gap:12px;align-items:center;padding:8px 10px;border-bottom:1px solid #ddd}
+          #q{flex:1;padding:6px 8px}#g{height:65vh;border-bottom:1px solid #ccc}pre{margin:10px;white-space:pre-wrap}</style>
+          <div id="bar"><input id="q" placeholder="Cari nama file atau fungsi, lalu tekan Enter">
+          <label><input type="checkbox" id="showTests"> Tampilkan tes</label></div>
+          <div id="g"></div><pre id="info">Klik sebuah titik.</pre>
           <script>
           const d = __DATA__;
-          const degree = id => d.edges.filter(e => e.to === id).length;
-          const net = new vis.Network(document.getElementById("g"), {
-            nodes: d.nodes.map(n => ({id: n.id, label: n.id.split("/").pop(), value: degree(n.id) + 1,
+          let net;
+          function render(showTests) {
+            const nodes = d.nodes.filter(n => showTests || !n.is_test);
+            const keep = new Set(nodes.map(n => n.id));
+            const edges = d.edges.filter(e => keep.has(e.from) && keep.has(e.to));
+            const degree = id => edges.filter(e => e.to === id).length;
+            net = new vis.Network(document.getElementById("g"), {
+              nodes: nodes.map(n => ({id: n.id, label: n.id.split("/").pop(), value: degree(n.id) + 1,
                                       group: n.id.split("/").slice(0, -1).join("/")})),
-            edges: d.edges.map(e => ({from: e.from, to: e.to, arrows: "to", dashes: e.jenis === "panggil"}))
-          }, {nodes: {shape: "dot"}});
+              edges: edges.map(e => ({from: e.from, to: e.to, arrows: "to", dashes: e.jenis === "panggil"}))
+            }, {nodes: {shape: "dot"}});
+            net.on("selectNode", e => show(e.nodes[0]));
+          }
           function show(id) {
             const n = d.nodes.find(n => n.id === id);
-            document.getElementById("info").textContent = [id,
+            document.getElementById("info").textContent = [
+              id + " (" + n.lines + " baris)",
+              n.doc ? "Deskripsi: " + n.doc : "",
               "Memakai: " + d.edges.filter(e => e.from === id).map(e => e.to).join(", "),
               "Dipakai oleh: " + d.edges.filter(e => e.to === id).map(e => e.from).join(", "),
-              ...n.simbol].join("\\n");
+              ...n.simbol
+            ].filter(Boolean).join("\\n");
           }
-          net.on("selectNode", e => show(e.nodes[0]));
+          render(false);
+          document.getElementById("showTests").onchange = e => render(e.target.checked);
           document.getElementById("q").onchange = e => {
             const q = e.target.value.toLowerCase();
             const n = d.nodes.find(n => (n.id + n.simbol.join()).toLowerCase().includes(q));
-            if (n) { net.selectNodes([n.id]); net.focus(n.id, {scale: 1.2}); show(n.id); }
+            if (n) {
+              if (n.is_test && !document.getElementById("showTests").checked) {
+                document.getElementById("showTests").checked = true;
+                render(true);
+              }
+              net.selectNodes([n.id]); net.focus(n.id, {scale: 1.2}); show(n.id);
+            }
           };
           </script>"""
 
@@ -223,8 +413,8 @@ jobs:
           Path(OUT, "RINGKASAN.md").write_text(md, encoding="utf-8")
           Path(OUT, "graph.json").write_text(data, encoding="utf-8")
           Path(OUT, "graph.html").write_text(page.replace("__DATA__", data.replace("<", "\\u003c")), encoding="utf-8")
-          report = (f"{len(files)} file, {len(edges)} relasi | semua teks ~{sum(map(len, files.values())) // 4} token"
-                    f" | ringkasan ~{len(md) // 4} token")
+          report = (f"{len(files)} file ({len(prod_files)} utama, {len(test_files)} tes), {len(edges)} relasi"
+                    f" | semua teks ~{sum(map(len, files.values())) // 4} token | ringkasan ~{len(md) // 4} token")
           print(report)
           with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a") as fh:
               fh.write(report + "\n")
@@ -232,8 +422,8 @@ jobs:
 
       - name: Commit jika berubah
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "Muhammad Ghazwan Caesaryan"
+          git config user.email "ghazwancaesaryan@gmail.com"
           git add -f peta-repo
           git diff --cached --quiet && exit 0
           git commit -m "chore: perbarui peta repo [skip ci]"
