@@ -6,3 +6,4 @@ dist/
 smoke.out
 smoke.err
 .venv/
+.pytest_cache/
