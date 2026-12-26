@@ -12,10 +12,11 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 
-from .audio import HOST_MAX_VOLUME, MAX_DELAY_MS, MIN_DELAY_MS, AudioEngine, LoopbackSource, ToneSource
+from .audio import HOST_MAX_VOLUME, MAX_DELAY_MS, MIN_DELAY_MS, VALID_CODECS, AudioEngine, LoopbackSource, ToneSource
 from .player import HOST_BUFFER_MS, HostPlayer, HostPlan, load_config, plan_host, print_devices, save_config
 from .session import Session
 from .sync import ClickTest
+from .win_audio import AutoAudioSwitch
 from .ws import DEFAULT_DELAY_MS, ClientManager, make_ws_router, reap_loop
 
 DEFAULT_PORT = 8841
@@ -415,6 +416,10 @@ def run_main() -> None:
     parser.add_argument("--delay", type=int, default=None,
                         help=f"delay target semua perangkat dalam ms ({MIN_DELAY_MS}-{MAX_DELAY_MS}); default: nilai "
                              "terakhir dari dashboard, awalnya 500")
+    parser.add_argument("--codec", choices=VALID_CODECS, default="bfp8",
+                        help="format siaran audio ke klien: bfp8 (hemat ~47%% bandwidth, default) atau pcm (mentah 16-bit)")
+    parser.add_argument("--no-auto-switch", action="store_true",
+                        help="jangan alihkan output default Windows ke VB-Cable secara otomatis")
     parser.add_argument("--list-devices", action="store_true", help="tampilkan perangkat output lalu keluar")
     args = parser.parse_args()
 
@@ -437,31 +442,41 @@ def run_main() -> None:
     manager = ClientManager()
     click_test = ClickTest(manager)
     source_cls = pick_source(args)
-    plan = None
-    host_player = None
-    if source_cls is LoopbackSource or (source_cls is ToneSource and args.host_play):
-        plan = plan_host(source_cls is LoopbackSource, args.host_play, args.speaker, args.no_host_play)
-        if plan.host_play:
-            offset = args.host_offset
-            if offset is None:
-                offset = float(load_config().get("host_offset_ms", 0.0))
-            buf = args.host_buffer
-            if buf is None:
-                buf = float(load_config().get("host_buffer_ms", HOST_BUFFER_MS))
-            host_player = HostPlayer(plan.speaker_name, offset_ms=offset, buffer_ms=buf)
-    delay = args.delay if args.delay is not None else load_config().get("delay_ms", DEFAULT_DELAY_MS)
+    auto_switch = AutoAudioSwitch()
+    switch_notes: list[str] = []
+    if source_cls is LoopbackSource and not args.no_auto_switch and not args.no_host_play:
+        switch_notes = auto_switch.activate()
     try:
-        delay = int(delay)
-    except (TypeError, ValueError):
-        delay = DEFAULT_DELAY_MS
-    engine = AudioEngine(manager, source_cls, delay, host_player) if source_cls else None
-    if engine is not None:
-        cfg = load_config()
-        engine.set_master(cfg.get("master_volume", 100))        # mute tidak diingat, volume ya
-        if host_player is not None:
-            host_player.set_volume(cfg.get("host_volume", 100))
-    if engine is not None and plan is not None:
-        engine.host_as_client = args.no_host_play and plan.default_virtual
-    app = create_app(session, manager, click_test, engine, ip, args.port)
-    print_banner(ip, args.port, session, plan, auto_ip=not args.ip)
-    uvicorn.run(app, host="0.0.0.0", port=args.port, log_level="warning")
+        plan = None
+        host_player = None
+        if source_cls is LoopbackSource or (source_cls is ToneSource and args.host_play):
+            plan = plan_host(source_cls is LoopbackSource, args.host_play, args.speaker, args.no_host_play,
+                             auto_switched=auto_switch.switched)
+            if switch_notes:
+                plan.lines = switch_notes + plan.lines
+            if plan.host_play:
+                offset = args.host_offset
+                if offset is None:
+                    offset = float(load_config().get("host_offset_ms", 0.0))
+                buf = args.host_buffer
+                if buf is None:
+                    buf = float(load_config().get("host_buffer_ms", HOST_BUFFER_MS))
+                host_player = HostPlayer(plan.speaker_name, offset_ms=offset, buffer_ms=buf)
+        delay = args.delay if args.delay is not None else load_config().get("delay_ms", DEFAULT_DELAY_MS)
+        try:
+            delay = int(delay)
+        except (TypeError, ValueError):
+            delay = DEFAULT_DELAY_MS
+        engine = AudioEngine(manager, source_cls, delay, host_player, codec=args.codec) if source_cls else None
+        if engine is not None:
+            cfg = load_config()
+            engine.set_master(cfg.get("master_volume", 100))        # mute tidak diingat, volume ya
+            if host_player is not None:
+                host_player.set_volume(cfg.get("host_volume", 100))
+        if engine is not None and plan is not None:
+            engine.host_as_client = args.no_host_play and plan.default_virtual
+        app = create_app(session, manager, click_test, engine, ip, args.port)
+        print_banner(ip, args.port, session, plan, auto_ip=not args.ip)
+        uvicorn.run(app, host="0.0.0.0", port=args.port, log_level="warning")
+    finally:
+        auto_switch.restore()
