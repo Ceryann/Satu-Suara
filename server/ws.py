@@ -100,6 +100,7 @@ class ClientManager:
         self._names: dict[str, str] = {}   # device_id -> nama, agar nama tetap saat reconnect
         self._controls: dict[str, dict] = {}   # device_id -> {volume, muted}, tetap saat reconnect
         self.delay_ms = DEFAULT_DELAY_MS       # delay target saat ini (diubah oleh AudioEngine.set_delay)
+        self.codec = "bfp8"                    # format audio biner aktif ("bfp8" atau "pcm")
         self.flags = {"nodrift": False, "nowake": False}   # uji A/B sementara (M6e): hanya sesi ini, tidak disimpan
 
     def set_flags(self, nodrift=None, nowake=None) -> dict:
@@ -260,7 +261,7 @@ def make_ws_router(session, manager: ClientManager, click_test) -> APIRouter:
                 "kind": client.kind,
                 "rate": RATE,
                 "channels": CHANNELS,
-                "format": FORMAT,
+                "format": manager.codec if manager.codec == "bfp8" else FORMAT,
                 "chunk_ms": CHUNK_MS,
                 "delay_ms": manager.delay_ms,
                 "flags": manager.flags,
