@@ -21,11 +21,14 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: 3. Instal library project dan PyInstaller
+      - name: 3. Instal library project, pytest, dan PyInstaller
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pyinstaller
+          pip install pyinstaller pytest
+
+      - name: 3b. Jalankan unit test
+        run: pytest -v
 
       - name: 4. Ubah project menjadi file .exe
         run: |
