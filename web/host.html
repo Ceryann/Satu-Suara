@@ -192,7 +192,10 @@ function hostLevelText(h) {
   if (!h || typeof h.peak_in_db !== "number") return "";
   if (h.peak_in_db <= -90) return "Level speaker PC: belum ada sinyal.";
   const d = (v) => String(v).replace("-", "\u2212") + " dBFS";
-  let t = "Puncak sinyal dari PC: " + d(h.peak_in_db) + " · ke speaker (sesudah volume): " + d(h.peak_out_db);
+  const outPart = typeof h.peak_out_db === "number" ? " · ke speaker (sesudah volume): " + d(h.peak_out_db) : "";
+  const limPart = typeof h.limiter_db === "number" && h.limiter_db < -0.5
+    ? " · limiter " + String(h.limiter_db).replace("-", "\u2212") + " dB" : "";
+  let t = "Puncak sinyal dari PC: " + d(h.peak_in_db) + outPart + limPart;
   if (h.peak_in_db < -18) {
     t += "\nSinyal dari PC kecil. Naikkan volume aplikasi sumber dan volume perangkat CABLE di Windows; slider ini hanya memperkuat.";
   } else {

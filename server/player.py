@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .audio import HOST_BOOST_DB, HOST_MAX_VOLUME, RATE, LinearResampler, to_stereo_f32
+from .audio import HOST_MAX_VOLUME, RATE, SincResampler, to_stereo_f32, volume_to_gain
 
 TOL_MS = 3.0            # selisih jam yang dibiarkan; lebih dari ini antrean dikoreksi (drop/diam)
 MAX_QUEUE_S = 3
@@ -31,16 +31,8 @@ BAD_HINTS = ("hdmi", "display", "digital", "spdif", "monitor", "nvidia", "amd")
 
 def host_gain(volume: float, muted: bool = False) -> float:
     """Skala slider speaker PC (0..HOST_MAX_VOLUME) -> gain.
-    0..100: kuadrat (lebih sesuai pendengaran). Di atas 100: dB linear, 100 -> 0 dB sampai
-    HOST_MAX_VOLUME -> +HOST_BOOST_DB, jadi 200% = +9 dB dan 300% = +18 dB bila maks 300.
-    Menyambung mulus di 100 (gain 1,0)."""
-    if muted:
-        return 0.0
-    v = max(0.0, min(float(HOST_MAX_VOLUME), float(volume)))
-    if v <= 100.0:
-        return (v / 100.0) ** 2
-    span = max(1.0, float(HOST_MAX_VOLUME) - 100.0)
-    return 10.0 ** ((v - 100.0) / span * HOST_BOOST_DB / 20.0)
+    Menggunakan volume_to_gain() agar konsisten di seluruh server (100% = 0 dB, +12 dB tiap +100%)."""
+    return volume_to_gain(volume, muted=muted, max_volume=HOST_MAX_VOLUME)
 
 
 # ---------------------------------------------------------------- konfigurasi kecil
@@ -135,7 +127,7 @@ class HostPlan:
 
 
 def plan_host(use_loopback: bool, force_host_play: bool, speaker_hint: str | None,
-              host_as_client: bool = False) -> HostPlan:
+              host_as_client: bool = False, auto_switched: bool = False) -> HostPlan:
     """Tentukan mode: 'PC ikut bersuara' (output default = virtual) atau 'Sumber saja'."""
     plan = HostPlan()
     if sys.platform != "win32":
@@ -173,10 +165,13 @@ def plan_host(use_loopback: bool, force_host_play: bool, speaker_hint: str | Non
                 plan.lines += [
                     "Mode      : PC ikut bersuara (tersinkron dengan HP)",
                     f"Speaker   : {spk['name']}  (ganti: --speaker \"nama\", daftar: --list-devices)",
-                    "Perhatian : output default Windows sedang diarahkan ke perangkat virtual.",
-                    "            Jika SatuSuara ditutup, suara PC hilang sampai kamu memilih speaker",
-                    "            lagi di Settings > System > Sound > Output.",
                 ]
+                if not auto_switched:
+                    plan.lines += [
+                        "Perhatian : output default Windows sedang diarahkan ke perangkat virtual.",
+                        "            Jika SatuSuara ditutup, suara PC hilang sampai kamu memilih speaker",
+                        "            lagi di Settings > System > Sound > Output.",
+                    ]
             elif use_loopback:
                 plan.lines.append("Mode      : Sumber saja (speaker PC memutar langsung, TANPA delay)")
                 if virtual_present:
@@ -243,6 +238,7 @@ class HostPlayer:
         # limiter dan pengukur level
         self._lim_gain = 1.0                # gain limiter saat ini (1,0 = tidak mengurangi)
         self._pk_in = 0.0                   # puncak sinyal masukan sebelum gain (0..1), meluruh pelan
+        self._pk_out = 0.0                  # puncak sinyal keluaran sesudah gain + limiter (0..1)
         # penghitung diagnostik (tampil di dashboard)
         self.n_underflow = 0                # PortAudio melapor callback terlambat (suara putus)
         self.n_correct = 0                  # koreksi drift KASAR (potong/diam, selisih > TOL_MS) setelah antrean selaras
@@ -265,7 +261,7 @@ class HostPlayer:
                 raise RuntimeError(f"speaker '{self.speaker_name}' tidak ditemukan")
             self.rate = int(dev["defaultSampleRate"])
             self.ch = max(1, int(dev["maxOutputChannels"]))
-            self._rs = None if self.rate == RATE else LinearResampler(RATE, self.rate)
+            self._rs = None if self.rate == RATE else SincResampler(RATE, self.rate)
             self._cont = pyaudio.paContinue
             self._stream = p.open(
                 format=pyaudio.paFloat32, channels=self.ch, rate=self.rate, output=True,
@@ -403,8 +399,9 @@ class HostPlayer:
             "gap": self.n_gap, "starve": self.n_starve,
             "jitter_ms": round(jitter, 1), "cb_max_ms": round(self._cb_max_ms, 1),
             "buffer_ms": self.buffer_ms,
-            # level sinyal MASUKAN (sebelum gain host): sehat bila puncak musik keras mendekati -6..0 dB
+            # level sinyal MASUKAN (sebelum gain host) dan KELUARAN (sesudah gain + limiter)
             "peak_in_db": round(20.0 * math.log10(max(self._pk_in, 1e-5)), 1),
+            "peak_out_db": round(20.0 * math.log10(max(self._pk_out, 1e-5)), 1),
             "limiter_db": round(20.0 * math.log10(max(self._lim_gain, 1e-5)), 1),   # 0 = limiter diam
             "limited": self.n_limit,
         }
@@ -474,6 +471,8 @@ class HostPlayer:
                         self._pk_in = max(float(np.abs(data).max()), self._pk_in * PEAK_DECAY)
                     data = data * self.gain
                     data = self._limit(data)
+                    if len(data):                                    # ukur level keluaran sesudah gain + limiter
+                        self._pk_out = max(float(np.abs(data).max()), self._pk_out * PEAK_DECAY)
                     if self.ch == 1:
                         out[lead_silence:lead_silence + got, 0] = data.mean(axis=1)
                     else:
@@ -483,6 +482,7 @@ class HostPlayer:
             else:
                 self._aligned = False                    # antrean kosong (underrun): selaraskan ulang nanti
                 self._pk_in *= PEAK_DECAY
+                self._pk_out *= PEAK_DECAY
         dur = (time.perf_counter() - t_now) * 1000.0
         self._cb_max_ms = max(dur, self._cb_max_ms * 0.995)
         return (out.tobytes(), self._cont)
