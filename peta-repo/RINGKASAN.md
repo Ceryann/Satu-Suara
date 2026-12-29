@@ -1,6 +1,6 @@
 # Peta Repo
 
-Dibuat otomatis dari commit `3d7d6f2` (16 file utama, 4 file tes, 18 relasi). Untuk detail implementasi, baca file dan rentang baris yang disebut di sini.
+Dibuat otomatis dari commit `8a00528` (17 file utama, 4 file tes, 18 relasi). Untuk detail implementasi, baca file dan rentang baris yang disebut di sini.
 
 ## Cuplikan README
 # SatuSuara
@@ -35,6 +35,7 @@ Dibuat otomatis dari commit `3d7d6f2` (16 file utama, 4 file tes, 18 relasi). Un
 - .github/workflows/ringkasan.yml (431)
 - .gitignore (9)
 - README.md (81)
+- pytest.ini (3)
 - requirements.txt (6)
 - run.py (5) — Titik masuk SatuSuara. Jalankan: python run.py (opsi: --port 8841 --ip 192.168.1.10)
 - server/__init__.py (0)
