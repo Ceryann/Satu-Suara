@@ -340,8 +340,12 @@ function stopSync() {
   burstTimer = pingTimer = null;
 }
 
+let lastPingSent = 0;
 function sendPing() {
-  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "ping", t0: performance.now() }));
+  if (ws && ws.readyState === 1) {
+    lastPingSent = performance.now();
+    ws.send(JSON.stringify({ type: "ping", t0: lastPingSent }));
+  }
 }
 
 function startSync() {
@@ -485,6 +489,7 @@ function noteStall(t, gap) {
 
 function onAudio(buf) {
   const now = performance.now();
+  if (now - lastPingSent >= 5000) sendPing();         // tetap kirim ping bila setInterval dibatasi saat layar mati
   const gap = lastArrival ? now - lastArrival : 0;   // jeda sejak pesan audio sebelumnya (normal ~40 ms)
   lastArrival = now;
   lastAudioAt = now;
@@ -539,6 +544,91 @@ function onAudio(buf) {
   nextStart = when + frames / 48000 / rate;
   lastSeq = seq;
   chunksPlayed++;
+}
+
+// ---- Audio latar & Media Session (tetap bunyi saat layar HP mati) ----------
+// Web Audio API saja sering ditangguhkan oleh Android/iOS begitu layar dimatikan karena browser tidak menganggapnya
+// pemutar media aktif. Elemen <audio> tak-dibisukan berdurasi 10 detik (sinyal -116 dBFS, tak terdengar) + MediaSession
+// mendaftarkan sesi media ke OS sehingga layanan latar browser, WebSocket, dan AudioContext tetap hidup tanpa mengganggu
+// sinkronisasi getOutputTimestamp().
+let bgAudio = null, bgAudioUrl = null, bgAudioActive = false, mediaPaused = false;
+
+function makeSilentWavUrl() {
+  const sr = 8000, sec = 10, n = sr * sec, dataSize = n * 2;
+  const buf = new ArrayBuffer(44 + dataSize), dv = new DataView(buf);
+  const str = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
+  str(0, "RIFF"); dv.setUint32(4, 36 + dataSize, true); str(8, "WAVE");
+  str(12, "fmt "); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+  dv.setUint32(24, sr, true); dv.setUint32(28, sr * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+  str(36, "data"); dv.setUint32(40, dataSize, true);
+  for (let i = 0; i < n; i++) dv.setInt16(44 + i * 2, (i & 1) ? 1 : -1, true);
+  return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+}
+
+function setMediaPaused(paused) {
+  mediaPaused = paused;
+  if (masterGain && audioCtx) masterGain.gain.setTargetAtTime(effectiveGain(), audioCtx.currentTime, 0.02);
+  if ("mediaSession" in navigator) {
+    try { navigator.mediaSession.playbackState = paused ? "paused" : "playing"; } catch (e) { /* abaikan */ }
+  }
+}
+
+function setupMediaSession() {
+  if (!("mediaSession" in navigator)) return;
+  try {
+    if (typeof MediaMetadata === "function") {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: "SatuSuara",
+        artist: "Audio tersinkron dari PC host",
+        artwork: [{ src: location.origin + "/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
+      });
+    }
+    navigator.mediaSession.playbackState = "playing";
+    navigator.mediaSession.setActionHandler("play", () => {
+      setMediaPaused(false);
+      if (bgAudio && bgAudio.paused) bgAudio.play().catch(() => { /* abaikan */ });
+      if (audioCtx && audioCtx.state !== "running") audioCtx.resume().catch(() => { /* abaikan */ });
+    });
+    navigator.mediaSession.setActionHandler("pause", () => {
+      setMediaPaused(true);
+      if (bgAudio && !bgAudio.paused) bgAudio.pause();
+    });
+    navigator.mediaSession.setActionHandler("stop", () => leave());
+  } catch (e) { /* abaikan */ }
+}
+
+function startBgAudio() {
+  mediaPaused = false;
+  try {
+    if (!bgAudioUrl) bgAudioUrl = makeSilentWavUrl();
+    if (!bgAudio) {
+      bgAudio = document.createElement("audio");
+      bgAudio.loop = true;
+      bgAudio.preload = "auto";
+      bgAudio.setAttribute("playsinline", "");
+      bgAudio.volume = 0.05;
+      bgAudio.src = bgAudioUrl;
+    }
+    const p = bgAudio.play();
+    if (p && p.then) {
+      p.then(() => { bgAudioActive = true; setupMediaSession(); }).catch(() => { bgAudioActive = false; });
+    } else {
+      bgAudioActive = true;
+      setupMediaSession();
+    }
+  } catch (e) { bgAudioActive = false; }
+}
+
+function stopBgAudio() {
+  bgAudioActive = false; mediaPaused = false;
+  if (bgAudio) { try { bgAudio.pause(); bgAudio.currentTime = 0; } catch (e) { /* abaikan */ } }
+  if ("mediaSession" in navigator) {
+    try {
+      navigator.mediaSession.playbackState = "none";
+      navigator.mediaSession.metadata = null;
+      for (const act of ["play", "pause", "stop"]) navigator.mediaSession.setActionHandler(act, null);
+    } catch (e) { /* abaikan */ }
+  }
 }
 
 // ---- Layar tetap menyala ---------------------------------------------------
@@ -608,6 +698,10 @@ setInterval(() => {
 function renderWake() {
   const el = $("wake-line");
   if (!joined) { el.textContent = ""; return; }
+  if (bgAudioActive) {
+    el.textContent = "Mode audio latar aktif (suara tetap berjalan saat layar HP dimatikan).";
+    return;
+  }
   el.textContent = wake.mode === "none"
     ? "Layar bisa padam sendiri. Jika suara berhenti saat layar padam, perpanjang waktu layar HP di pengaturan."
     : "Layar dijaga tetap menyala selama tersambung.";
@@ -763,19 +857,34 @@ function connect() {
 setInterval(() => {
   if (userStopped) return;
   if (connected && ws && performance.now() - lastMsgAt > DEAD_MS) forceReconnect();
-  if (joined && audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => { /* butuh tap */ });
+  if (joined && !mediaPaused && audioCtx && audioCtx.state !== "running" && audioCtx.state !== "closed")
+    audioCtx.resume().catch(() => { /* butuh tap */ });
 }, 2000);
 function retryNow() { if (!connected && !userStopped && token && retryTimer) { retries = 0; connect(); } }
 window.addEventListener("online", retryNow);
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState !== "visible" || userStopped) return;
+  if (userStopped) return;
+  if (document.visibilityState === "hidden") {
+    if (joined && !mediaPaused) {
+      if (bgAudio && bgAudio.paused) bgAudio.play().catch(() => { /* abaikan */ });
+      if (audioCtx && audioCtx.state !== "running" && audioCtx.state !== "closed") audioCtx.resume().catch(() => { /* abaikan */ });
+    }
+    return;
+  }
+  if (joined && !mediaPaused) {
+    if (bgAudio && bgAudio.paused) bgAudio.play().catch(() => { /* abaikan */ });
+    if (audioCtx && audioCtx.state !== "running" && audioCtx.state !== "closed") audioCtx.resume().catch(() => { /* abaikan */ });
+  }
   if (connected && ws) {                         // HP baru dibuka: pastikan koneksinya masih hidup
     sendPing();
     setTimeout(() => { if (connected && ws && performance.now() - lastMsgAt > 4000) forceReconnect(); }, 3000);
   } else retryNow();
 });
 document.addEventListener("pointerdown", () => {
-  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => { /* abaikan */ });
+  if (joined && !mediaPaused) {
+    if (audioCtx && audioCtx.state !== "running" && audioCtx.state !== "closed") audioCtx.resume().catch(() => { /* abaikan */ });
+    if (bgAudio && bgAudio.paused) bgAudio.play().catch(() => { /* abaikan */ });
+  }
 }, true);
 
 // ---- Layar kode ------------------------------------------------------------
@@ -850,7 +959,13 @@ $("btn-join").addEventListener("click", async () => {
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) throw new Error("tanpa-audio");
+    startBgAudio();                              // mulai di dalam gesture tap agar sesi audio latar diizinkan OS
     audioCtx = new AC();
+    audioCtx.addEventListener("statechange", () => {
+      if (joined && !userStopped && !mediaPaused && audioCtx && audioCtx.state !== "running" && audioCtx.state !== "closed") {
+        audioCtx.resume().catch(() => { /* abaikan */ });
+      }
+    });
     await audioCtx.resume();
     masterGain = audioCtx.createGain();
     masterGain.gain.value = effectiveGain();
@@ -890,6 +1005,7 @@ $("btn-test").addEventListener("click", () => {
 
 // ---- Volume dan offset (C-05, C-06) ----------------------------------------
 function effectiveGain() {
+  if (mediaPaused) return 0;
   const local = Math.pow(volume / 100, 2);
   const remote = remoteMuted ? 0 : Math.pow(remoteVolume / 100, 2);
   return local * remote;
@@ -1013,6 +1129,7 @@ function teardown() {
   if (audioCtx) { try { audioCtx.close(); } catch (e) { /* abaikan */ } }
   audioCtx = null; masterGain = null; analyser = null; clickBuf = null;
   joined = false; connected = false;
+  stopBgAudio();
   releaseWake();
   lastSeq = -1; nextStart = 0; lastAudioAt = 0; inLate = false; minLead = Infinity; errHist.length = 0; trimPpm = 0;
   offRun = 0; lastArrival = 0;
