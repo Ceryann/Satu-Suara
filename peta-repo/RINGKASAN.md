@@ -1,6 +1,6 @@
 # Peta Repo
 
-Dibuat otomatis dari commit `8a00528` (17 file utama, 4 file tes, 18 relasi). Untuk detail implementasi, baca file dan rentang baris yang disebut di sini.
+Dibuat otomatis dari commit `e69cc3c` (17 file utama, 4 file tes, 18 relasi). Untuk detail implementasi, baca file dan rentang baris yang disebut di sini.
 
 ## Cuplikan README
 # SatuSuara
@@ -46,7 +46,7 @@ Dibuat otomatis dari commit `8a00528` (17 file utama, 4 file tes, 18 relasi). Un
 - server/sync.py (39) — Jam server dan Tes Bunyi (M1).
 - server/win_audio.py (366) — Utilitas Core Audio Windows (tanpa dependensi eksternal): baca/ganti perangkat output default & cek volume.
 - server/ws.py (300) — WebSocket penerima: hello/welcome, ping/pong, Tes Bunyi, audio (M3).
-- web/client.html (1152)
+- web/client.html (1179)
 - web/host.html (381)
 
 ## Relasi antarfile utama
