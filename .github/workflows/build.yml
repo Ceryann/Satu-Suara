@@ -28,7 +28,7 @@ jobs:
           pip install pyinstaller pytest
 
       - name: 3b. Jalankan unit test
-        run: pytest -v
+        run: python -m pytest -v
 
       - name: 4. Ubah project menjadi file .exe
         run: |
