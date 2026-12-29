@@ -9,7 +9,7 @@
 - **Hemat bandwidth (~47%)**: siaran default memakai kompresi **BFP-8** (*Block Floating-Point 8-bit*, ~816 kbps per perangkat, tanpa latensi tambahan) atau opsi `--codec pcm` untuk PCM 16-bit mentah (~1,54 Mbps).
 - **Resampling Lanczos-4**: resampler *windowed-sinc* 8-tap streaming untuk menjaga kejernihan audio saat sample rate perangkat bukan 48 kHz.
 - **Dashboard Host (`http://localhost:8841/host`)**: kode gabung 4 digit, QR code, pengaturan volume utama, boost volume speaker PC hingga 300% dengan limiter *attack/release*, pengaturan delay target (200–2000 ms), offset speaker PC, dan pemantauan status tiap klien.
-- **Kontrol Penerima di Browser**: volume lokal, equalizer 3-band (Bass/Mid/Treble) dengan preset, offset waktu per perangkat, pemeter LED, dan penjaga layar tetap menyala (*Wake Lock* / *NoSleep*).
+- **Kontrol Penerima di Browser**: volume lokal, offset waktu per perangkat, pemeter LED, dan penjaga layar tetap menyala (*Wake Lock* / *NoSleep*).
 
 ## Instalasi & Menjalankan
 

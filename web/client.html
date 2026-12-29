@@ -118,12 +118,6 @@ input[type=range]::-moz-range-progress{height:.5rem; border-radius:1rem; backgro
 input[type=range]::-moz-range-thumb{
   width:1.15rem; height:1.15rem; border-radius:50%; background:#fff; border:4px solid var(--amber);
 }
-.presets{display:grid; grid-template-columns:repeat(4,1fr); gap:.4rem; margin:.5rem 0 .2rem}
-.preset{
-  min-height:2.75rem; padding:0 .25rem; border:1px solid var(--line2); border-radius:.8rem;
-  background:var(--panel2); color:var(--text); font:inherit; font-size:.9rem; font-weight:650; cursor:pointer;
-}
-.preset[aria-pressed="true"]{background:var(--amber); border-color:var(--amber); color:#2b1a00}
 .offrow{display:flex; align-items:center; gap:.5rem}
 .step{
   flex:none; width:3.1rem; height:2.75rem; border:1px solid var(--line2); border-radius:.8rem;
@@ -241,21 +235,6 @@ button:focus-visible, input:focus-visible{outline:3px solid var(--text); outline
       <input id="vol" type="range" min="0" max="100" step="1" value="80">
       <p id="remote-line" class="hint" role="status"></p>
       <hr class="sep">
-      <div class="row"><span><b>Pengaturan suara</b></span></div>
-      <div class="presets" role="group" aria-label="Preset suara">
-        <button class="preset" type="button" data-eq="0,0,0">Normal</button>
-        <button class="preset" type="button" data-eq="6,0,0">Bass</button>
-        <button class="preset" type="button" data-eq="-2,4,1">Vokal</button>
-        <button class="preset" type="button" data-eq="0,-1,5">Jernih</button>
-      </div>
-      <div class="row"><label for="eq-bass">Bass</label><output id="eq-bass-out" for="eq-bass">0 dB</output></div>
-      <input id="eq-bass" type="range" min="-12" max="12" step="1" value="0">
-      <div class="row"><label for="eq-mid">Mid</label><output id="eq-mid-out" for="eq-mid">0 dB</output></div>
-      <input id="eq-mid" type="range" min="-12" max="12" step="1" value="0">
-      <div class="row"><label for="eq-treble">Treble</label><output id="eq-treble-out" for="eq-treble">0 dB</output></div>
-      <input id="eq-treble" type="range" min="-12" max="12" step="1" value="0">
-      <p class="hint">Hanya berlaku di perangkat ini. Pilih Normal untuk suara asli.</p>
-      <hr class="sep">
       <div class="row">
         <label for="off"><svg class="i"><use href="#i-clock"/></svg>Offset waktu</label>
         <output id="off-out" for="off">0 ms</output>
@@ -341,55 +320,6 @@ let connected = false;
 const DEAD_MS = 11000, CONNECT_TIMEOUT_MS = 8000, LONG_DOWN_S = 30;
 let failStreak = 0, downSince = 0, lastMsgAt = 0, everConnected = false, connTimer = null;
 let analyser = null, userStopped = false;
-
-// ---- Pengaturan suara (bass, mid, treble) ----------------------------------
-// masterGain -> [bass -> mid -> treble -> pembatas puncak] -> analyser -> speaker.
-// Saat semua 0 dB rantai filter dilewati, jadi suara sama persis dengan tanpa pengaturan.
-const EQ_BANDS = [
-  { id: "bass", type: "lowshelf", freq: 200 },
-  { id: "mid", type: "peaking", freq: 1000, q: 0.8 },
-  { id: "treble", type: "highshelf", freq: 3500 },
-];
-const LIMIT_KNEE = 0.89, LIMIT_RANGE = 4;       // di bawah knee tidak diubah; masukan sampai 4x (+12 dB) ditangani
-const clampDb = (v) => Math.min(12, Math.max(-12, Math.round(Number(v)) || 0));
-let eq = (() => { const a = (store.get("ss_eq") || "").split(","); return EQ_BANDS.map((_, i) => clampDb(a[i])); })();
-let eqNodes = null;
-
-function limitCurve() {                          // pembatas lembut tanpa latensi (tidak menggeser sinkron)
-  const n = 8193, c = new Float32Array(n), room = 1 - LIMIT_KNEE;
-  for (let i = 0; i < n; i++) {
-    const v = ((i / (n - 1)) * 2 - 1) * LIMIT_RANGE, m = Math.abs(v);
-    c[i] = m <= LIMIT_KNEE ? v : Math.sign(v) * (LIMIT_KNEE + room * Math.tanh((m - LIMIT_KNEE) / room));
-  }
-  return c;
-}
-
-function buildEq(ctx) {
-  if (!ctx.createBiquadFilter || !ctx.createWaveShaper) return null;
-  const filters = EQ_BANDS.map((b, i) => {
-    const f = ctx.createBiquadFilter();
-    f.type = b.type; f.frequency.value = b.freq; f.gain.value = eq[i];
-    if (b.q) f.Q.value = b.q;
-    return f;
-  });
-  const pre = ctx.createGain(), limiter = ctx.createWaveShaper();
-  pre.gain.value = 1 / LIMIT_RANGE;              // kurva WaveShaper hanya menerima -1..1
-  limiter.curve = limitCurve();
-  filters[0].connect(filters[1]); filters[1].connect(filters[2]);
-  filters[2].connect(pre); pre.connect(limiter);
-  return { filters, out: limiter, active: null };
-}
-
-function routeAudio() {
-  if (!masterGain) return;
-  const dest = analyser || audioCtx.destination;
-  const active = !!eqNodes && eq.some((v) => v !== 0);
-  if (eqNodes && eqNodes.active === active) return;
-  masterGain.disconnect();
-  if (eqNodes) { eqNodes.out.disconnect(); eqNodes.active = active; }
-  if (active) { masterGain.connect(eqNodes.filters[0]); eqNodes.out.connect(dest); }
-  else masterGain.connect(dest);
-}
 
 // ---- Sinkron jam (PRD 8.2) -------------------------------------------------
 // Jam server = performance.now() + clockOffset (semua dalam ms).
@@ -931,8 +861,7 @@ $("btn-join").addEventListener("click", async () => {
       viz.data = new Uint8Array(analyser.frequencyBinCount);
       analyser.connect(audioCtx.destination);
     }
-    eqNodes = buildEq(audioCtx);
-    routeAudio();
+    masterGain.connect(analyser || audioCtx.destination);
     clickBuf = makeClick(audioCtx);
     joined = true;
     acquireWake();                               // harus dari tap pengguna (tombol Gabung)
@@ -1002,31 +931,12 @@ function setVolume(v) {
   if (masterGain) masterGain.gain.setTargetAtTime(effectiveGain(), audioCtx.currentTime, 0.02);
 }
 
-function setEq(values) {
-  eq = EQ_BANDS.map((_, i) => clampDb(values[i]));
-  EQ_BANDS.forEach((b, i) => {
-    const el = $("eq-" + b.id);
-    el.value = eq[i]; paint(el);
-    $("eq-" + b.id + "-out").textContent = (eq[i] > 0 ? "+" : eq[i] < 0 ? "\u2212" : "") + Math.abs(eq[i]) + " dB";
-    if (eqNodes) eqNodes.filters[i].gain.setTargetAtTime(eq[i], audioCtx.currentTime, 0.02);
-  });
-  for (const p of document.querySelectorAll(".preset"))
-    p.setAttribute("aria-pressed", String(p.dataset.eq === eq.join(",")));
-  store.set("ss_eq", eq.join(","));
-  routeAudio();
-}
-EQ_BANDS.forEach((b, i) => $("eq-" + b.id).addEventListener("input", (e) => {
-  const next = eq.slice(); next[i] = +e.target.value; setEq(next);
-}));
-for (const p of document.querySelectorAll(".preset"))
-  p.addEventListener("click", () => setEq(p.dataset.eq.split(",")));
 $("off").addEventListener("input", (e) => setOffset(+e.target.value));
 $("off-minus").addEventListener("click", () => setOffset(manualOffsetMs - 5));
 $("off-plus").addEventListener("click", () => setOffset(manualOffsetMs + 5));
 $("vol").addEventListener("input", (e) => setVolume(+e.target.value));
 setOffset(manualOffsetMs);
 setVolume(volume);
-setEq(eq);
 
 function start() {
   userStopped = false;
@@ -1101,7 +1011,7 @@ function teardown() {
   clearTimeout(connTimer); connTimer = null; downSince = 0; failStreak = 0;
   stopViz();
   if (audioCtx) { try { audioCtx.close(); } catch (e) { /* abaikan */ } }
-  audioCtx = null; masterGain = null; analyser = null; clickBuf = null; eqNodes = null;
+  audioCtx = null; masterGain = null; analyser = null; clickBuf = null;
   joined = false; connected = false;
   releaseWake();
   lastSeq = -1; nextStart = 0; lastAudioAt = 0; inLate = false; minLead = Infinity; errHist.length = 0; trimPpm = 0;
